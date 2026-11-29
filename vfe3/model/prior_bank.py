@@ -789,11 +789,17 @@ class PriorBank(nn.Module):
         untie_decode_bank:    bool,
         decode_coordinates:     str,
         prior_covariance_table: str,
+        frame_parameterization: str = "group_exp",
 
         diagonal_covariance: bool  = True,           # derived from the family (VFE3Config.diagonal_covariance)
         irrep_dims:             Optional[List[int]] = None,
     ) -> None:
         super().__init__()
+        if frame_parameterization not in ("group_exp", "nongroup_affine_pair"):
+            raise ValueError(
+                "frame_parameterization must be 'group_exp' or 'nongroup_affine_pair', "
+                f"got {frame_parameterization!r}")
+        self.frame_parameterization = frame_parameterization
         if prior_covariance_table not in PRIOR_COVARIANCE_TABLES:
             raise ValueError(f"prior_covariance_table must be one of {PRIOR_COVARIANCE_TABLES}, "
                              f"got {prior_covariance_table!r}")
@@ -962,6 +968,14 @@ class PriorBank(nn.Module):
             decode_sigma_log = (torch.full((vocab_size, K), sigma_log_init) if self.sigma_log_embed is None
                                 else self._prior_sigma_log_table())
             self.decode_sigma_log_embed = nn.Parameter(decode_sigma_log.clone().detach())
+        # Non-group two-matrix affine control (frame_parameterization='nongroup_affine_pair'): independent
+        # unconstrained Delta B table for the inverse-frame slot (B = I + Delta B), initialized at the same
+        # phi_scale after all legacy RNG draws so default 'group_exp' keeps 100% identical state_dict keys and RNG.
+        if self.frame_parameterization == "nongroup_affine_pair":
+            self.phi_inv_embed: Optional[nn.Parameter] = nn.Parameter(
+                phi_scale * torch.randn(vocab_size, n_gen))
+        else:
+            self.phi_inv_embed = None
 
     def encode(
         self,
@@ -1184,7 +1198,9 @@ class PriorBank(nn.Module):
             raise ValueError(
                 f"canonical_frame device {canonical_frame.inverse.device} differs from the query's {mu_q.device}")
         frame = (canonical_frame if compact == canonical_frame.block_diagonal
-                 else CanonicalFrameContext(canonical_frame.forward, canonical_frame.inverse, compact))
+                 else CanonicalFrameContext(
+                     canonical_frame.forward, canonical_frame.inverse, compact,
+                     require_mutual_inverse=canonical_frame.require_mutual_inverse))
         xi = frame_matvec(frame.inverse, mu_q, compact)                          # (..., N, K)
         if sigma_q is None or self.decode_mode == "linear":
             return xi, sigma_q
@@ -1294,7 +1310,9 @@ class PriorBank(nn.Module):
         inverse = canonical_frame.inverse
         compact = canonical_frame.block_diagonal or inverse.dim() == mu_q.dim() + 2
         frame = (canonical_frame if compact == canonical_frame.block_diagonal
-                 else CanonicalFrameContext(canonical_frame.forward, canonical_frame.inverse, compact))
+                 else CanonicalFrameContext(
+                     canonical_frame.forward, canonical_frame.inverse, compact,
+                     require_mutual_inverse=canonical_frame.require_mutual_inverse))
         full = get_decode_registration(self.decode_mode).supports_full
         return mu_q, frame_diagonal_local_covariance(c_q, frame, diagonal=not full)     # (..., N, K[, K])
 
@@ -1380,7 +1398,9 @@ class PriorBank(nn.Module):
                     and cov is not None and cov.dim() == mu_q.dim()):
                 inverse = canonical_frame.inverse
                 compact = canonical_frame.block_diagonal or inverse.dim() == mu_q.dim() + 2
-                frame = CanonicalFrameContext(canonical_frame.forward, inverse, compact)
+                frame = CanonicalFrameContext(
+                    canonical_frame.forward, inverse, compact,
+                    require_mutual_inverse=canonical_frame.require_mutual_inverse)
                 cov = reference_covariance(mu_q, sigma_q, frame)                   # (..., N, K, K)
             return xi, cov
         if canonical_frame is not None:
@@ -2307,8 +2327,15 @@ def _encode_per_token(
     mu = pb._prior_mu_table()[token_ids]                                     # (B, N, K) token prior
     sigma = _encode_prior_sigma(pb, token_ids)                               # (B,N,K) or (B,N,K,K)
     phi = pb.phi_embed[token_ids]                                            # (B, N, n_gen)
+    keep = None
     if pb.training and getattr(pb, "phi_type_dropout", 0.0) > 0.0:
-        phi = phi * phi_type_keep_mask(pb, token_ids).unsqueeze(-1).to(phi.dtype)
+        keep = phi_type_keep_mask(pb, token_ids).unsqueeze(-1).to(phi.dtype)
+        phi = phi * keep
+    if getattr(pb, "phi_inv_embed", None) is not None:
+        phi_inv = pb.phi_inv_embed[token_ids]                                # (B, N, n_gen) Delta B
+        if keep is not None:
+            phi_inv = phi_inv * keep
+        setattr(phi, "_vfe3_nongroup_phi_inv", phi_inv)
     return BeliefState(mu=mu, sigma=sigma, phi=phi)
 
 

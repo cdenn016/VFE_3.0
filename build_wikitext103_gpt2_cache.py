@@ -52,7 +52,7 @@ TOKEN_DTYPE: str = "int32"                # "int32" (new builds) | "int64" (the 
 
 DATASET_ID = "Salesforce/wikitext"
 DATASET_CONFIG = "wikitext-103-raw-v1"
-DATASET_REVISION = "6231e49f19a707241d6b84d9cff60a3a86b85a85"
+DATASET_REVISION = "b08601e04326c79dfdd32d625aee71d232d685c3"
 
 # Declared parquet order per split; the stream is these objects' text rows in stored order.
 SPLIT_FILES: Dict[str, Tuple[str, ...]] = {

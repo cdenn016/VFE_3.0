@@ -1,0 +1,542 @@
+r"""CPU unit tests for ``colab_experiments.py``, ``colab_rtx6000.ipynb``, and Linux import safety."""
+
+from __future__ import annotations
+
+import ast
+import json
+import math
+from pathlib import Path
+
+import pytest
+
+import colab_experiments as ce
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _write_fake_run(
+    parent_dir: Path,
+    folder_name: str,
+    *,
+    seed: int,
+    data_seed: int,
+    test_best_ce: float | None = 3.55,
+    test_ce: float | None = 3.56,
+    dataset: str = "wikitext-103",
+    write_test_results: bool = True,
+    write_failure: bool = False,
+    checkpoint_steps: tuple[int, ...] = (),
+) -> Path:
+    run_dir = parent_dir / folder_name
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "config.json").write_text(
+        json.dumps({"dataset": dataset, "n_params": 123456, "config": {"seed": seed}}),
+        encoding="utf-8",
+    )
+    (run_dir / "provenance.json").write_text(
+        json.dumps({"seed": seed, "data_seed": data_seed, "git_sha": "abc1234", "git_dirty": False}),
+        encoding="utf-8",
+    )
+    if test_best_ce is not None or test_ce is not None:
+        summary = {
+            "n_steps": 15000,
+            "wall_time_s": 1200.0,
+            "best_val_ppl": math.exp(test_best_ce) if test_best_ce is not None and math.isfinite(test_best_ce) else None,
+            "test_best_ce": test_best_ce,
+            "test_ce": test_ce,
+        }
+        (run_dir / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
+    if write_test_results:
+        (run_dir / "test_results.json").write_text(
+            json.dumps({"test_best_ce": test_best_ce, "test_ce": test_ce}),
+            encoding="utf-8",
+        )
+    if write_failure:
+        (run_dir / "failure.json").write_text(json.dumps({"status": "failed"}), encoding="utf-8")
+    if checkpoint_steps:
+        ckpt_dir = run_dir / "checkpoints"
+        ckpt_dir.mkdir(parents=True, exist_ok=True)
+        for step in checkpoint_steps:
+            (ckpt_dir / f"step_{step}.pt").write_bytes(f"ckpt-step-{step}".encode("ascii"))
+    return run_dir
+
+
+# ------------------------------------------------------------------------------------------------
+# 1. Linux / headless safety checks
+# ------------------------------------------------------------------------------------------------
+
+def test_process_utils_has_no_unconditional_wintypes_import() -> None:
+    """``vfe3/process_utils.py`` must guard ``ctypes.wintypes`` under ``os.name == 'nt'`` for Linux/Colab."""
+    src_path = REPO_ROOT / "vfe3" / "process_utils.py"
+    tree = ast.parse(src_path.read_text(encoding="utf-8"), filename=str(src_path))
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert "wintypes" not in alias.name, "Top-level unconditional wintypes import breaks Linux"
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            names = [a.name for a in node.names]
+            assert "wintypes" not in mod and "wintypes" not in names, (
+                "Top-level unconditional 'from ctypes import wintypes' crashes on Linux"
+            )
+    # Confirm module still imports cleanly on the host OS.
+    import vfe3.process_utils as pu
+
+    assert hasattr(pu, "spawn_process_tree")
+    assert hasattr(pu, "run_process_tree")
+
+
+def test_headless_matplotlib_backend_set() -> None:
+    import os
+
+    assert os.environ.get("MPLBACKEND") == "Agg"
+    import vfe3.viz.figures as figs
+
+    assert figs.matplotlib.get_backend().lower() == "agg"
+
+
+# ------------------------------------------------------------------------------------------------
+# 2. Config resolution, base configs, and suite validation
+# ------------------------------------------------------------------------------------------------
+
+def test_effective_config_env_overrides() -> None:
+    cfg = ce.effective_config(
+        env={
+            "VFE3_COLAB_SUITE": "tier2_2512_controls",
+            "VFE3_COLAB_DRIVE_DIR": "/tmp/fake_drive",
+            "VFE3_COLAB_LOCAL_DIR": "/tmp/fake_local",
+            "VFE3_COLAB_DRY_RUN": "1",
+            "VFE3_COLAB_REQUIRE_CLEAN_GIT": "false",
+            "VFE3_COLAB_SECOND_CORPUS": "wiki-ja",
+            "VFE3_COLAB_POSTHOC_CHECKPOINTS": "/a/run1, /b/run2",
+        }
+    )
+    assert cfg["suite"] == "tier2_2512_controls"
+    assert cfg["drive_sync_dir"] == "/tmp/fake_drive"
+    assert cfg["local_work_dir"] == "/tmp/fake_local"
+    assert cfg["dry_run"] is True
+    assert cfg["require_clean_git"] is False
+    assert cfg["second_corpus"] == "wiki-ja"
+    assert cfg["posthoc_checkpoints"] == ["/a/run1", "/b/run2"]
+
+    with pytest.raises(ValueError, match="Unknown suite"):
+        ce.effective_config(env={"VFE3_COLAB_SUITE": "nonexistent_suite"})
+    with pytest.raises(ValueError, match="second_corpus"):
+        ce.effective_config(env={"VFE3_COLAB_SECOND_CORPUS": "invalid-corpus"})
+
+
+def test_embedded_base_configs_valid_and_match_archives_if_present() -> None:
+    cfg128 = ce.load_k128_base_cfg()
+    assert (cfg128.embed_dim, cfg128.n_heads, cfg128.n_layers, cfg128.max_steps) == (128, 4, 6, 15000)
+
+    cfg192 = ce.load_k192_base_cfg()
+    assert (cfg192.embed_dim, cfg192.n_heads, cfg192.n_layers, cfg192.max_steps) == (192, 6, 8, 120000)
+
+    archive_128 = Path(r"D:\DATA_KEEP\10-25-2026_Experiments\35.06_wikitext-103_K128_paper-arms\config.json")
+    if archive_128.is_file():
+        expected = json.loads(archive_128.read_text(encoding="utf-8"))["config"]
+        assert ce.K128_PAPER_ARMS_BASE_RAW == expected
+
+    archive_192 = Path(r"D:\DATA_KEEP\25.12_wikitext-103_K192_block_glk_mlp_s6\config.json")
+    if archive_192.is_file():
+        expected = json.loads(archive_192.read_text(encoding="utf-8"))["config"]
+        assert ce.K192_2512_BASE_RAW == expected
+
+
+def test_all_training_suites_build_and_validate_configs() -> None:
+    # 1. tier1_nongroup
+    ng_specs = ce.build_suite_specs("tier1_nongroup", compute_counts=False)
+    slugs = [s.arm_slug for s in ng_specs]
+    assert slugs == ["evaluated", "nongroup_affine_pair"]
+    assert ng_specs[0].cfg.frame_parameterization == "group_exp"
+    assert ng_specs[1].cfg.frame_parameterization == "nongroup_affine_pair"
+    assert ng_specs[1].seeds == [(6, 3), (23, 23), (54, 54)]
+    assert ng_specs[1].cfg.checkpoint_interval == 3000
+
+    # 2. tier1_covariant_rest
+    rest_specs = ce.build_suite_specs("tier1_covariant_rest", compute_counts=False)
+    rest_by_slug = {s.arm_slug: s for s in rest_specs}
+    assert set(rest_by_slug) == {
+        "block_family_reference",
+        "block_family_cholesky",
+        "reference_block",
+        "intertwiner_block",
+    }
+    assert rest_by_slug["block_family_reference"].cfg.family == "gaussian_block"
+    assert rest_by_slug["block_family_reference"].cfg.block_coordinates == "reference"
+    assert rest_by_slug["block_family_reference"].cfg.decode_coordinates == "reference"
+    assert rest_by_slug["block_family_cholesky"].cfg.prior_covariance_table == "block_cholesky"
+    assert rest_by_slug["block_family_cholesky"].cfg.gauge_transport == "off"
+
+    # 3. tier1_corpora (wiki-en and wiki-ja)
+    for second in ("wiki-en", "wiki-ja"):
+        corp_specs = ce.build_suite_specs(
+            "tier1_corpora",
+            {**ce.CONFIG, "second_corpus": second},
+            compute_counts=False,
+        )
+        assert len(corp_specs) == 8
+        word_specs = [s for s in corp_specs if s.dataset == "wikitext-103-word-eos"]
+        sec_specs = [s for s in corp_specs if s.dataset == second]
+        assert len(word_specs) == 4
+        assert len(sec_specs) == 4
+        for sp in word_specs:
+            assert sp.cfg.vocab_size == 267735
+            if sp.kind == "vfe":
+                assert sp.cfg.decode_ce_checkpoint == "auto_aggregate"
+        for sp in sec_specs:
+            assert sp.cfg.vocab_size == 100277
+
+    # 4. tier2_2512_controls
+    t2_specs = ce.build_suite_specs("tier2_2512_controls", compute_counts=False)
+    t2_by_slug = {s.arm_slug: s for s in t2_specs}
+    assert list(t2_by_slug) == ["2512_decode_constant", "2512_chart_affine", "2512_no_residual"]
+    assert t2_by_slug["2512_decode_constant"].cfg.decode_covariance == "constant"
+    assert t2_by_slug["2512_chart_affine"].cfg.content_link_chart == "affine"
+    assert t2_by_slug["2512_no_residual"].cfg.attention_residual is False
+    for sp in t2_specs:
+        assert (sp.cfg.embed_dim, sp.cfg.n_heads, sp.cfg.n_layers, sp.cfg.max_steps) == (192, 6, 8, 120000)
+
+    # 5. all
+    all_specs = ce.build_suite_specs("all", compute_counts=False)
+    assert len(all_specs) == len(ng_specs) + len(rest_specs) + 8 + len(t2_specs)
+
+
+def test_dry_run_mode_validates_all_suites_without_training(tmp_path: Path) -> None:
+    result = ce.run_suite(
+        {
+            **ce.CONFIG,
+            "suite": "all",
+            "dry_run": True,
+            "local_work_dir": str(tmp_path / "local"),
+            "drive_sync_dir": str(tmp_path / "drive"),
+        }
+    )
+    assert result["dry_run"] is True
+    assert result["suite"] == "all"
+    assert result["n_specs"] == 17
+    assert not (tmp_path / "local").exists()
+
+    ph_result = ce.run_suite(
+        {
+            **ce.CONFIG,
+            "suite": "posthoc_f1_f4",
+            "dry_run": True,
+            "local_work_dir": str(tmp_path / "local"),
+            "drive_sync_dir": str(tmp_path / "drive"),
+        }
+    )
+    assert ph_result["dry_run"] is True
+    assert ph_result["suite"] == "posthoc_f1_f4"
+
+
+# ------------------------------------------------------------------------------------------------
+# 3. Skip-completed, checkpoint-resume, Drive sync, and manifest / markdown summary
+# ------------------------------------------------------------------------------------------------
+
+def test_skip_completed_and_checkpoint_resume_discovery(tmp_path: Path) -> None:
+    drive_root = tmp_path / "drive"
+    local_root = tmp_path / "local"
+    suite, slug = "tier1_nongroup", "nongroup_affine_pair"
+    drive_arm = drive_root / suite / slug
+    local_arm = local_root / suite / slug
+
+    # Seed (6, 3): complete on Drive (both summary.json + test_results.json)
+    done_run = _write_fake_run(
+        drive_arm,
+        f"34.80_{ce.run_label(slug, 6, 3)}",
+        seed=6,
+        data_seed=3,
+        test_best_ce=math.log(34.80),
+        write_test_results=True,
+    )
+    assert ce.is_run_completed(done_run)
+    assert ce.find_completed_run([drive_root, local_root], suite, slug, 6, 3) == done_run
+
+    # Seed (23, 23): missing test_results.json -> NOT completed
+    partial_run = _write_fake_run(
+        drive_arm,
+        f"20261129-120000_{ce.run_label(slug, 23, 23)}",
+        seed=23,
+        data_seed=23,
+        test_best_ce=3.60,
+        write_test_results=False,
+        checkpoint_steps=(3000, 6000),
+    )
+    assert not ce.is_run_completed(partial_run)
+    assert ce.find_completed_run([drive_root, local_root], suite, slug, 23, 23) is None
+
+    # A crashed run at step 9000 carrying failure.json must NOT be chosen for resume
+    _write_fake_run(
+        local_arm,
+        f"20261129-130000_{ce.run_label(slug, 23, 23)}",
+        seed=23,
+        data_seed=23,
+        test_best_ce=None,
+        test_ce=None,
+        write_test_results=False,
+        write_failure=True,
+        checkpoint_steps=(9000,),
+    )
+
+    resumed = ce.find_resumable_checkpoint([drive_root, local_root], suite, slug, 23, 23, max_steps=15000)
+    assert resumed is not None
+    step, ckpt_path, src_dir = resumed
+    assert step == 6000
+    assert ckpt_path.name == "step_6000.pt"
+    assert src_dir == partial_run
+
+    # Stage checkpoint from Drive onto local SSD
+    staged_ckpt = ce.stage_resume_source_locally(src_dir, ckpt_path, local_root)
+    assert staged_ckpt.is_file()
+    assert staged_ckpt.resolve().is_relative_to(local_root.resolve())
+    assert (staged_ckpt.parent.parent / "config.json").is_file()
+
+
+def test_drive_sync_and_periodic_checkpoint_syncer(tmp_path: Path) -> None:
+    local_root = tmp_path / "local"
+    drive_root = tmp_path / "drive"
+    suite, slug = "tier1_nongroup", "nongroup_affine_pair"
+    label = ce.run_label(slug, 54, 54)
+    local_arm = local_root / suite / slug
+    drive_arm = drive_root / suite / slug
+
+    # Create an active local run with step_3000.pt
+    active = _write_fake_run(
+        local_arm,
+        f"20261129-140000_{label}",
+        seed=54,
+        data_seed=54,
+        test_best_ce=None,
+        test_ce=None,
+        write_test_results=False,
+        checkpoint_steps=(3000,),
+    )
+    syncer = ce.PeriodicCheckpointSyncer(local_arm, drive_arm, label, poll_interval_s=60.0)
+    assert syncer.sync_once() == 3000
+    assert syncer.sync_once() is None  # no change -> no redundant copy
+
+    in_prog_ckpts = drive_arm / f"_in_progress_{label}" / "checkpoints"
+    assert (in_prog_ckpts / "step_3000.pt").is_file()
+    assert (drive_arm / f"_in_progress_{label}" / "config.json").is_file()
+
+    # Write step_6000.pt locally -> syncer copies step_6000.pt and prunes step_3000.pt on Drive
+    (active / "checkpoints" / "step_6000.pt").write_bytes(b"ckpt-step-6000")
+    assert syncer.sync_once() == 6000
+    assert (in_prog_ckpts / "step_6000.pt").is_file()
+    assert not (in_prog_ckpts / "step_3000.pt").exists()
+
+    # Complete run and sync whole run folder to Drive, then clean up _in_progress_
+    completed = _write_fake_run(
+        local_arm,
+        f"35.10_{label}",
+        seed=54,
+        data_seed=54,
+        test_best_ce=math.log(35.10),
+        write_test_results=True,
+    )
+    synced = ce.sync_run_dir_to_drive(completed, drive_arm)
+    ce.cleanup_in_progress_dir(drive_arm, label)
+    assert synced.is_dir()
+    assert ce.is_run_completed(synced)
+    assert not (drive_arm / f"_in_progress_{label}").exists()
+
+
+def test_manifest_paired_delta_ce_and_latex_summary(tmp_path: Path) -> None:
+    local_root = tmp_path / "local"
+    drive_root = tmp_path / "drive"
+    specs = ce.build_suite_specs("tier1_nongroup", compute_counts=False)
+
+    # Create 3 paired runs for evaluated and nongroup_affine_pair
+    eval_ces = {(6, 3): 3.50, (23, 23): 3.52, (54, 54): 3.54}
+    ng_ces = {(6, 3): 3.60, (23, 23): 3.64, (54, 54): 3.68}  # deltas: +0.10, +0.12, +0.14 -> mean +0.12, SE sqrt(0.0004/3)
+
+    for (s, d), ce_val in eval_ces.items():
+        _write_fake_run(
+            drive_root / "tier1_nongroup" / "evaluated",
+            f"{math.exp(ce_val):.2f}_{ce.run_label('evaluated', s, d)}",
+            seed=s,
+            data_seed=d,
+            test_best_ce=ce_val,
+        )
+    for (s, d), ce_val in ng_ces.items():
+        _write_fake_run(
+            drive_root / "tier1_nongroup" / "nongroup_affine_pair",
+            f"{math.exp(ce_val):.2f}_{ce.run_label('nongroup_affine_pair', s, d)}",
+            seed=s,
+            data_seed=d,
+            test_best_ce=ce_val,
+        )
+
+    manifest = ce.load_existing_manifest(local_root, drive_root)
+    manifest["suite"] = "tier1_nongroup"
+    ce.refresh_suite_manifest_entry(manifest, specs, [drive_root, local_root])
+    manifest["posthoc_f1_f4"] = {
+        "interventions": [
+            {
+                "run_name": "35.06_demo",
+                "split": "validation",
+                "modes": {
+                    "full": {"ce": 3.55, "delta_ce_vs_full": 0.0},
+                    "F1_embed": {"ce": 3.65, "delta_ce_vs_full": 0.10},
+                    "F2_attention": {"ce": 3.70, "delta_ce_vs_full": 0.15},
+                    "F3_mlp": {"ce": 3.85, "delta_ce_vs_full": 0.30},
+                    "F4_decode": {"ce": 3.60, "delta_ce_vs_full": 0.05},
+                    "all_frames_identity": {"ce": 4.10, "delta_ce_vs_full": 0.55},
+                },
+            }
+        ],
+        "rescore": None,
+    }
+    manifest_path, summary_path = ce.update_manifest_and_summary(local_root, drive_root, manifest)
+
+    assert manifest_path.is_file()
+    assert summary_path.is_file()
+    assert (drive_root / "colab_manifest.json").is_file()
+    assert (drive_root / "colab_summary.md").is_file()
+
+    ng_entry = manifest["suites"]["tier1_nongroup"]["arms"]["nongroup_affine_pair"]
+    paired = ng_entry["paired_vs_ref"]
+    assert paired["n_paired"] == 3
+    assert math.isclose(paired["mean_delta_ce"], 0.12, abs_tol=1e-12)
+    expected_se = math.sqrt(((0.02**2 + 0.0 + 0.02**2) / 2.0) / 3.0)
+    assert math.isclose(paired["se_delta_ce"], expected_se, abs_tol=1e-12)
+
+    summary_text = summary_path.read_text(encoding="utf-8")
+    assert "## Suite: `tier1_nongroup`" in summary_text
+    assert "## Post-Hoc F1--F4 Role-Wise Frame Interventions" in summary_text
+    assert "```latex" in summary_text
+    assert "+0.1200" in summary_text
+    assert "\\pm" in summary_text
+
+
+# ------------------------------------------------------------------------------------------------
+# 4. Colab notebook nbformat-4 & Python syntax validation
+# ------------------------------------------------------------------------------------------------
+
+def test_colab_notebook_valid_nbformat4_and_python_syntax() -> None:
+    nb_path = REPO_ROOT / "colab_rtx6000.ipynb"
+    assert nb_path.is_file()
+    nb = json.loads(nb_path.read_text(encoding="utf-8"))
+
+    assert nb.get("nbformat") == 4
+    assert isinstance(nb.get("nbformat_minor"), int) and nb["nbformat_minor"] >= 0
+    assert isinstance(nb.get("metadata"), dict)
+    cells = nb.get("cells")
+    assert isinstance(cells, list) and len(cells) >= 4
+
+    code_cells = [c for c in cells if c.get("cell_type") == "code"]
+    assert len(code_cells) == 4, f"Expected 4 code cells, found {len(code_cells)}"
+
+    combined_source = []
+    for idx, cell in enumerate(code_cells, start=1):
+        src = "".join(cell["source"]) if isinstance(cell["source"], list) else str(cell["source"])
+        assert src.strip(), f"Code cell {idx} is empty"
+        ast.parse(src, filename=f"colab_rtx6000.ipynb:cell_{idx}")
+        combined_source.append(src)
+
+    full_text = "\n".join(combined_source)
+    assert "cdenn016/VFE_3.0" in full_text
+    assert "build_wikitext103_gpt2_cache" in full_text
+    assert "build_wikitext103_word_cache" in full_text
+    assert "wikitext-103-word-eos" in full_text
+    assert "colab_experiments.py" in full_text
+    assert "colab_summary.md" in full_text
+    assert "MPLBACKEND" in full_text
+
+
+# ------------------------------------------------------------------------------------------------
+# 5. Post-hoc F1-F4 suite signature compatibility, checkpoint discovery, and summary integration
+# ------------------------------------------------------------------------------------------------
+
+def test_posthoc_f1_f4_suite_dispatch_and_filtering(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import inspect
+    import vfe3.frame_interventions as fi
+
+    # Verify exact public API signatures in vfe3.frame_interventions match colab_experiments's calls
+    sig_f1 = inspect.signature(fi.run_checkpoint_f1_f4)
+    for kw in ("split", "max_seq_len", "eval_stride", "device", "out_path"):
+        assert kw in sig_f1.parameters, f"run_checkpoint_f1_f4 missing parameter {kw!r}"
+
+    sig_rs = inspect.signature(fi.run_shared_protocol_rescore)
+    for kw in ("max_seq_len", "eval_stride", "split", "device", "out_path", "overwrite"):
+        assert kw in sig_rs.parameters, f"run_shared_protocol_rescore missing parameter {kw!r}"
+
+    local_root = tmp_path / "local"
+    drive_root = tmp_path / "drive"
+
+    # VFE run (should be discovered)
+    vfe_run = _write_fake_run(
+        drive_root / "tier1_nongroup" / "evaluated",
+        "35.06_evaluated_s6_d3",
+        seed=6,
+        data_seed=3,
+    )
+    (vfe_run / "best_model.pt").write_bytes(b"fake-vfe")
+
+    # Conventional baseline run (should be filtered out by auto-discovery)
+    base_run = _write_fake_run(
+        drive_root / "tier1_corpora" / "wiki_en__tf_matched_total",
+        "42.00_tf_s6_d3",
+        seed=6,
+        data_seed=3,
+    )
+    (base_run / "config.json").write_text(
+        json.dumps({"dataset": "wiki-en", "config": {"model_family": "conventional_transformer", "seed": 6}}),
+        encoding="utf-8",
+    )
+    (base_run / "best_model.pt").write_bytes(b"fake-baseline")
+
+    discovered = ce.discover_posthoc_checkpoints({"posthoc_checkpoints": []}, [drive_root, local_root])
+    assert discovered == [vfe_run]
+
+    calls: list[tuple[str, object]] = []
+
+    def fake_f1_f4(run_dir, *, split="validation", max_seq_len=None, eval_stride=None, device="cuda", out_path=None):
+        calls.append(("f1_f4", (Path(run_dir), split, max_seq_len, eval_stride, device)))
+        out = {
+            "modes": {
+                "full": {"ce": 3.55, "delta_ce_vs_full": 0.0},
+                "F1_embed": {"ce": 3.60, "delta_ce_vs_full": 0.05},
+                "F2_attention": {"ce": 3.75, "delta_ce_vs_full": 0.20},
+                "F3_mlp": {"ce": 3.90, "delta_ce_vs_full": 0.35},
+                "F4_decode": {"ce": 3.58, "delta_ce_vs_full": 0.03},
+                "all_frames_identity": {"ce": 4.20, "delta_ce_vs_full": 0.65},
+            }
+        }
+        if out_path is not None:
+            Path(out_path).write_text(json.dumps(out), encoding="utf-8")
+        return out
+
+    def fake_rescore(run_dirs, *, max_seq_len=256, eval_stride=64, split="test", device="cuda", out_path=None, overwrite=False):
+        calls.append(("rescore", ([Path(r) for r in run_dirs], max_seq_len, eval_stride, split, device, overwrite)))
+        out = {"comparison_table": "run | ce | ppl\n35.06_evaluated_s6_d3 | 3.5570 | 35.06\n"}
+        if out_path is not None:
+            Path(out_path).write_text(json.dumps(out), encoding="utf-8")
+        return out
+
+    monkeypatch.setattr(fi, "run_checkpoint_f1_f4", fake_f1_f4)
+    monkeypatch.setattr(fi, "run_shared_protocol_rescore", fake_rescore)
+
+    result = ce.run_suite(
+        {
+            **ce.CONFIG,
+            "suite": "posthoc_f1_f4",
+            "dry_run": False,
+            "require_clean_git": False,
+            "device": "cpu",
+            "local_work_dir": str(local_root),
+            "drive_sync_dir": str(drive_root),
+        }
+    )
+    assert len(result["interventions"]) == 1
+    assert result["rescore"]["comparison_table"].startswith("run | ce | ppl")
+    assert calls[0][0] == "f1_f4"
+    assert calls[1][0] == "rescore"
+    assert calls[1][1][-1] is True  # overwrite=True
+    assert (drive_root / "colab_manifest.json").is_file()
+    summary_md = (drive_root / "colab_summary.md").read_text(encoding="utf-8")
+    assert "Appendix F (`tab:interventions`) LaTeX Rows" in summary_md
+    assert "Shared-Protocol Rescore Comparison" in summary_md
+    assert "+0.3500" in summary_md
+

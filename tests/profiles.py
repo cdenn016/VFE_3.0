@@ -65,6 +65,7 @@ _CONFIG_VALUES: dict[str, Any] = {
     'decode_ranking_fp64_escalation': True,
     'gauge_group': 'block_glk',
     'gauge_transport': 'on',
+    'frame_parameterization': 'group_exp',
     'group_n': None,
     'irrep_spec': None,
     'irrep_spec_seed': 0,
@@ -496,6 +497,7 @@ _PRIOR_BANK_BASELINE: dict[str, Any] = {
     'untie_decode_bank': False,
     'decode_coordinates': 'local',
     'prior_covariance_table': 'diagonal',
+    'frame_parameterization': 'group_exp',
 }
 
 

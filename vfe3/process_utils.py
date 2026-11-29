@@ -10,7 +10,6 @@ import signal
 import subprocess
 import sys
 from time import monotonic, sleep
-from ctypes import wintypes
 from typing import Mapping, Optional, Sequence
 
 
@@ -30,132 +29,134 @@ _WINDOWS_GATED_LAUNCHER = (
     "sys.exit(child.wait())"
 )
 
+if os.name == "nt":
+    from ctypes import wintypes
 
-class _IO_COUNTERS(ctypes.Structure):
-    _fields_ = [
-        ("ReadOperationCount", ctypes.c_uint64),
-        ("WriteOperationCount", ctypes.c_uint64),
-        ("OtherOperationCount", ctypes.c_uint64),
-        ("ReadTransferCount", ctypes.c_uint64),
-        ("WriteTransferCount", ctypes.c_uint64),
-        ("OtherTransferCount", ctypes.c_uint64),
-    ]
-
-
-class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
-    _fields_ = [
-        ("PerProcessUserTimeLimit", ctypes.c_int64),
-        ("PerJobUserTimeLimit", ctypes.c_int64),
-        ("LimitFlags", wintypes.DWORD),
-        ("MinimumWorkingSetSize", ctypes.c_size_t),
-        ("MaximumWorkingSetSize", ctypes.c_size_t),
-        ("ActiveProcessLimit", wintypes.DWORD),
-        ("Affinity", ctypes.c_size_t),
-        ("PriorityClass", wintypes.DWORD),
-        ("SchedulingClass", wintypes.DWORD),
-    ]
-
-
-class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION_STRUCT(ctypes.Structure):
-    _fields_ = [
-        ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
-        ("IoInfo", _IO_COUNTERS),
-        ("ProcessMemoryLimit", ctypes.c_size_t),
-        ("JobMemoryLimit", ctypes.c_size_t),
-        ("PeakProcessMemoryUsed", ctypes.c_size_t),
-        ("PeakJobMemoryUsed", ctypes.c_size_t),
-    ]
-
-
-class _JOBOBJECT_BASIC_PROCESS_ID_LIST(ctypes.Structure):
-    """Header of the job's live-PID listing; only the two counts are read back here."""
-
-    _fields_ = [
-        ("NumberOfAssignedProcesses", wintypes.DWORD),
-        ("NumberOfProcessIdsInList", wintypes.DWORD),
-        ("ProcessIdList", ctypes.c_size_t * 1),
-    ]
-
-
-class _WindowsJob:
-    """Own one Windows Job Object whose closure kills all assigned descendants."""
-
-    def __init__(self) -> None:
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
-        kernel32.CreateJobObjectW.restype = wintypes.HANDLE
-        kernel32.SetInformationJobObject.argtypes = [
-            wintypes.HANDLE,
-            ctypes.c_int,
-            ctypes.c_void_p,
-            wintypes.DWORD,
+    class _IO_COUNTERS(ctypes.Structure):
+        _fields_ = [
+            ("ReadOperationCount", ctypes.c_uint64),
+            ("WriteOperationCount", ctypes.c_uint64),
+            ("OtherOperationCount", ctypes.c_uint64),
+            ("ReadTransferCount", ctypes.c_uint64),
+            ("WriteTransferCount", ctypes.c_uint64),
+            ("OtherTransferCount", ctypes.c_uint64),
         ]
-        kernel32.SetInformationJobObject.restype = wintypes.BOOL
-        kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
-        kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
-        kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
-        kernel32.TerminateJobObject.restype = wintypes.BOOL
-        kernel32.QueryInformationJobObject.argtypes = [
-            wintypes.HANDLE,
-            ctypes.c_int,
-            ctypes.c_void_p,
-            wintypes.DWORD,
-            ctypes.POINTER(wintypes.DWORD),
+
+    class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_int64),
+            ("PerJobUserTimeLimit", ctypes.c_int64),
+            ("LimitFlags", wintypes.DWORD),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", wintypes.DWORD),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", wintypes.DWORD),
+            ("SchedulingClass", wintypes.DWORD),
         ]
-        kernel32.QueryInformationJobObject.restype = wintypes.BOOL
-        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-        kernel32.CloseHandle.restype = wintypes.BOOL
 
-        handle = kernel32.CreateJobObjectW(None, None)
-        if not handle:
-            raise ctypes.WinError(ctypes.get_last_error())
-        information = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION_STRUCT()
-        information.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-        if not kernel32.SetInformationJobObject(
-            handle,
-            _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
-            ctypes.byref(information),
-            ctypes.sizeof(information),
-        ):
-            error = ctypes.get_last_error()
-            kernel32.CloseHandle(handle)
-            raise ctypes.WinError(error)
-        self._kernel32 = kernel32
-        self._handle = handle
+    class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION_STRUCT(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+            ("IoInfo", _IO_COUNTERS),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
 
-    def assign(self, process: subprocess.Popen[str]) -> None:
-        if not self._kernel32.AssignProcessToJobObject(self._handle, process._handle):
-            raise ctypes.WinError(ctypes.get_last_error())
+    class _JOBOBJECT_BASIC_PROCESS_ID_LIST(ctypes.Structure):
+        """Header of the job's live-PID listing; only the two counts are read back here."""
 
-    def terminate(self, exit_code: int = 1) -> None:
-        if self._handle and not self._kernel32.TerminateJobObject(self._handle, exit_code):
-            raise ctypes.WinError(ctypes.get_last_error())
+        _fields_ = [
+            ("NumberOfAssignedProcesses", wintypes.DWORD),
+            ("NumberOfProcessIdsInList", wintypes.DWORD),
+            ("ProcessIdList", ctypes.c_size_t * 1),
+        ]
 
-    def active_process_count(self) -> Optional[int]:
-        """Processes still assigned to the job (0 once drained, None when the query fails)."""
-        if not self._handle:
-            return 0
-        listing = _JOBOBJECT_BASIC_PROCESS_ID_LIST()
-        returned = wintypes.DWORD(0)
-        ok = self._kernel32.QueryInformationJobObject(
-            self._handle,
-            _JOB_OBJECT_BASIC_PROCESS_ID_LIST,
-            ctypes.byref(listing),
-            ctypes.sizeof(listing),
-            ctypes.byref(returned),
-        )
-        # A job holding more than one live PID overflows the single-slot listing, but Windows still
-        # fills both counts before failing with ERROR_MORE_DATA -- that is a valid "not drained yet".
-        if not ok and ctypes.get_last_error() != _ERROR_MORE_DATA:
-            return None
-        return int(listing.NumberOfAssignedProcesses)
+    class _WindowsJob:
+        """Own one Windows Job Object whose closure kills all assigned descendants."""
 
-    def close(self) -> None:
-        if self._handle:
-            handle = self._handle
-            self._handle = None
-            if not self._kernel32.CloseHandle(handle):
+        def __init__(self) -> None:
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+            kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+            kernel32.SetInformationJobObject.argtypes = [
+                wintypes.HANDLE,
+                ctypes.c_int,
+                ctypes.c_void_p,
+                wintypes.DWORD,
+            ]
+            kernel32.SetInformationJobObject.restype = wintypes.BOOL
+            kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+            kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+            kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+            kernel32.TerminateJobObject.restype = wintypes.BOOL
+            kernel32.QueryInformationJobObject.argtypes = [
+                wintypes.HANDLE,
+                ctypes.c_int,
+                ctypes.c_void_p,
+                wintypes.DWORD,
+                ctypes.POINTER(wintypes.DWORD),
+            ]
+            kernel32.QueryInformationJobObject.restype = wintypes.BOOL
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel32.CloseHandle.restype = wintypes.BOOL
+
+            handle = kernel32.CreateJobObjectW(None, None)
+            if not handle:
                 raise ctypes.WinError(ctypes.get_last_error())
+            information = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION_STRUCT()
+            information.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            if not kernel32.SetInformationJobObject(
+                handle,
+                _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                ctypes.byref(information),
+                ctypes.sizeof(information),
+            ):
+                error = ctypes.get_last_error()
+                kernel32.CloseHandle(handle)
+                raise ctypes.WinError(error)
+            self._kernel32 = kernel32
+            self._handle = handle
+
+        def assign(self, process: subprocess.Popen[str]) -> None:
+            if not self._kernel32.AssignProcessToJobObject(self._handle, process._handle):
+                raise ctypes.WinError(ctypes.get_last_error())
+
+        def terminate(self, exit_code: int = 1) -> None:
+            if self._handle and not self._kernel32.TerminateJobObject(self._handle, exit_code):
+                raise ctypes.WinError(ctypes.get_last_error())
+
+        def active_process_count(self) -> Optional[int]:
+            """Processes still assigned to the job (0 once drained, None when the query fails)."""
+            if not self._handle:
+                return 0
+            listing = _JOBOBJECT_BASIC_PROCESS_ID_LIST()
+            returned = wintypes.DWORD(0)
+            ok = self._kernel32.QueryInformationJobObject(
+                self._handle,
+                _JOB_OBJECT_BASIC_PROCESS_ID_LIST,
+                ctypes.byref(listing),
+                ctypes.sizeof(listing),
+                ctypes.byref(returned),
+            )
+            # A job holding more than one live PID overflows the single-slot listing, but Windows still
+            # fills both counts before failing with ERROR_MORE_DATA -- that is a valid "not drained yet".
+            if not ok and ctypes.get_last_error() != _ERROR_MORE_DATA:
+                return None
+            return int(listing.NumberOfAssignedProcesses)
+
+        def close(self) -> None:
+            if self._handle:
+                handle = self._handle
+                self._handle = None
+                if not self._kernel32.CloseHandle(handle):
+                    raise ctypes.WinError(ctypes.get_last_error())
+else:
+    class _WindowsJob:  # pragma: no cover - Windows-only Job Object placeholder on POSIX
+        """Placeholder on POSIX platforms where process groups replace Windows Job Objects."""
+        pass
 
 
 def _kill_process_tree(

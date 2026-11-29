@@ -77,6 +77,7 @@ _apply_config_notice_filter()
 # phi always uses exact group-product composition. Encode/decode modes likewise use their
 # registries. The static tuples below are the remaining seams WITHOUT a registry.
 _VALID_GAUGE_TRANSPORT     = ("on", "off", "frozen")
+_VALID_FRAME_PARAMETERIZATIONS = ("group_exp", "nongroup_affine_pair")
 # Supported structure groups on the projected routes (so_n takes group_n and irrep_spec, one irrep
 # block per head, blocks may differ in size). The retired names are refused.
 _RETIRED_GAUGE_GROUPS      = frozenset({"glk", "tied_block_glk", "so_k", "sp", "sp_n"})
@@ -496,6 +497,16 @@ class VFE3Config:
     #           or a comparison mode (which rotates the routing moments, never the frame)
     #   frozen  a random fixed frame: keeps phi_scale, coerces m_phi_lr=0 (same parameter count as "on")
     gauge_transport:                  str             = "on"
+
+    # "group_exp" | "nongroup_affine_pair"
+    # Parameterization of the per-type vertex frame pair (U_i, U_i^{-1}) -> (A_i, B_i):
+    #   group_exp             one Lie-algebra table phi_embed mapped via U = exp(phi.G), U^{-1} = exp(-phi.G) (default)
+    #   nongroup_affine_pair  falsifying non-group control: two independent unconstrained block-diagonal delta tables
+    #                         phi_embed (Delta A) and phi_inv_embed (Delta B) yielding forward_frame = I + Delta A
+    #                         and inverse_frame = I + Delta B with zero matrix_exp and zero B = A^{-1} coupling.
+    #                         only: gauge_group="block_glk", encode_mode="per_token", pos_phi="none",
+    #                         m_phi_update_mode="adamw", phi_frame_condition_max=None, phi_mstep_max_matrix_norm=None
+    frame_parameterization:           str             = "group_exp"
 
     # so_n and su_n only (None for every other group). group_n is the N of SO(N) (int >= 2) or SU(N)
     # (int >= 3), decoupled from K. irrep_spec: [(label, mult), ...] | "random" (so_n only).
@@ -1611,6 +1622,32 @@ class VFE3Config:
                 "the frame is fixed, not learned.",
                 UserWarning, stacklevel=2,
             )
+
+        _require(self.frame_parameterization, _VALID_FRAME_PARAMETERIZATIONS, "frame_parameterization")
+        if self.frame_parameterization == "nongroup_affine_pair":
+            nongroup_problems = []
+            if self.gauge_group != "block_glk":
+                nongroup_problems.append(f"gauge_group='block_glk' (got {self.gauge_group!r})")
+            if self.encode_mode != "per_token":
+                nongroup_problems.append(f"encode_mode='per_token' (got {self.encode_mode!r})")
+            if self.pos_phi != "none":
+                nongroup_problems.append(
+                    f"pos_phi='none' (positional frames compose via the Lie-group exponential; got {self.pos_phi!r})")
+            if self.m_phi_update_mode != "adamw":
+                nongroup_problems.append(
+                    f"m_phi_update_mode='adamw' (manifold frame updates require Lie-group charts; got "
+                    f"{self.m_phi_update_mode!r})")
+            if self.phi_frame_condition_max is not None:
+                nongroup_problems.append(
+                    f"phi_frame_condition_max=None (condition clamping acts on Lie-algebra exp(phi); got "
+                    f"{self.phi_frame_condition_max!r})")
+            if self.phi_mstep_max_matrix_norm is not None:
+                nongroup_problems.append(
+                    f"phi_mstep_max_matrix_norm=None (chart norm projection acts on Lie-algebra exp(phi); got "
+                    f"{self.phi_mstep_max_matrix_norm!r})")
+            if nongroup_problems:
+                raise ValueError(
+                    "frame_parameterization='nongroup_affine_pair' requires " + "; ".join(nongroup_problems))
 
         # model structure
         for name in ("vocab_size", "embed_dim", "max_seq_len", "n_heads"):
@@ -2999,6 +3036,10 @@ class VFE3Config:
             mark(("frame_inverse_adjoint_precision",),
                  f"gauge_transport={self.gauge_transport!r} severs the frame tables from autograd, so no frame "
                  "inverse takes a gradient")
+        if self.frame_parameterization == "nongroup_affine_pair":
+            mark(("transport_chart_max_norm", "frame_pair_escalation_tol", "frame_inverse_adjoint_precision"),
+                 "frame_parameterization='nongroup_affine_pair' builds unconstrained (I + Delta A, I + Delta B) "
+                 "without matrix_exp or inverse-pair coupling")
         if (self.prior_covariance_table == "block_cholesky"
                 and (self.decode_mode == "linear" or not self.untie_decode_bank)):
             mark(("sigma_log_floor_mode",),

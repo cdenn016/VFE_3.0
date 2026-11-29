@@ -17,7 +17,7 @@ dense :math:`K \times K` factor.
 
 from __future__ import annotations
 
-from typing import Any, Optional
+from typing import Any, Optional, Tuple
 
 import torch
 
@@ -238,6 +238,46 @@ def local_covariance(
         if not diagonal:
             out = 0.5 * (out + out.transpose(-1, -2))
     return out.to(C.dtype)
+
+
+def nongroup_affine_frame_pair(
+    delta_forward: torch.Tensor,                   # (..., n_gen) Delta A coordinates
+    delta_inverse: torch.Tensor,                   # (..., n_gen) Delta B coordinates
+    n_heads:       int,                            # H
+    head_dim:      int,                            # d
+    *,
+    shared:        bool = False,                   # gauge_tying='shared': one (d, d) block expanded to H heads
+) -> Tuple[torch.Tensor, torch.Tensor]:            # (..., H, d, d) forward = I + Delta A, inverse = I + Delta B
+    r"""Build an unconstrained non-group block-diagonal frame pair :math:`(A, B) = (I + \Delta A, I + \Delta B)`.
+
+    Zero ``matrix_exp``, zero ``linalg.inv``, and zero :math:`B = A^{-1}` coupling. Runs with autocast disabled in
+    float32 (or float64 when either operand is float64), matching the frame-action precision convention.
+    """
+    if delta_forward.shape != delta_inverse.shape:
+        raise ValueError(
+            "nongroup_affine_frame_pair requires matching delta shapes, got "
+            f"{tuple(delta_forward.shape)} and {tuple(delta_inverse.shape)}")
+    dtype = _work_dtype(delta_forward, delta_inverse)
+    lead = delta_forward.shape[:-1]
+    with torch.autocast(device_type=delta_forward.device.type, enabled=False):
+        df = delta_forward.to(dtype)
+        di = delta_inverse.to(dtype)
+        eye = torch.eye(head_dim, dtype=dtype, device=df.device)
+        if shared:
+            expected = head_dim * head_dim
+            if df.shape[-1] != expected:
+                raise ValueError(
+                    f"shared nongroup_affine_pair expects n_gen={expected}, got {df.shape[-1]}")
+            forward = (eye + df.reshape(*lead, 1, head_dim, head_dim)).expand(*lead, n_heads, head_dim, head_dim)
+            inverse = (eye + di.reshape(*lead, 1, head_dim, head_dim)).expand(*lead, n_heads, head_dim, head_dim)
+        else:
+            expected = n_heads * head_dim * head_dim
+            if df.shape[-1] != expected:
+                raise ValueError(
+                    f"per-head nongroup_affine_pair expects n_gen={expected}, got {df.shape[-1]}")
+            forward = eye + df.reshape(*lead, n_heads, head_dim, head_dim)
+            inverse = eye + di.reshape(*lead, n_heads, head_dim, head_dim)
+    return forward, inverse
 
 
 def identity_frame(frame: Any) -> Any:             # CanonicalFrameContext -> CanonicalFrameContext

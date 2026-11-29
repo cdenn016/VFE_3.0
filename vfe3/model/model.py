@@ -34,6 +34,8 @@ from vfe3.contracts import (
     EStepGradientOutput,
     EStepGradientRecord,
     MStepCapture,
+    mark_gathered_frame_index,
+    mark_gathered_frame_pair,
     trusted_dense_frame_context,
 )
 from vfe3.geometry.groups import GaugeGroup, get_group
@@ -242,14 +244,23 @@ def _freeze_frame_copy(
     copy:  bool = True,
 ) -> Optional[torch.Tensor]:
     """Own one version-bound frame copy for a private read-only snapshot lifetime."""
+    phi_inv = getattr(value, "_vfe3_nongroup_phi_inv", None) if isinstance(value, torch.Tensor) else None
     if not copy:
-        return _freeze_tensor(value, copy=False)
+        frozen = _freeze_tensor(value, copy=False)
+        if phi_inv is not None and frozen is not None:
+            setattr(frozen, "_vfe3_nongroup_phi_inv", _freeze_tensor(phi_inv, copy=False))
+        return frozen
     if (cache is None or type(value) is not torch.Tensor
             or torch.is_inference_mode_enabled() or value.is_inference()):
-        return _freeze_tensor(value)
+        frozen = _freeze_tensor(value)
+        if phi_inv is not None and frozen is not None:
+            setattr(frozen, "_vfe3_nongroup_phi_inv", _freeze_tensor(phi_inv))
+        return frozen
     key = (id(value), value._version)
     if key not in cache:
         frozen = _freeze_tensor(value)
+        if phi_inv is not None and frozen is not None:
+            setattr(frozen, "_vfe3_nongroup_phi_inv", _freeze_tensor(phi_inv))
         cache[key] = (value, frozen)  # retain the source so Python cannot reuse its identity
         cache[(id(frozen), frozen._version)] = (frozen, frozen)
     return cache[key][1]
@@ -497,6 +508,7 @@ class VFEModel(nn.Module):
             irrep_dims=list(self.group.irrep_dims),
             decode_coordinates=cfg.decode_coordinates,
             prior_covariance_table=cfg.prior_covariance_table,
+            frame_parameterization=cfg.frame_parameterization,
         )
         # Type-level frame dropout (training forwards only; read by the per_token encoder).
         self.prior_bank.phi_type_dropout = float(cfg.phi_type_dropout)
@@ -685,6 +697,7 @@ class VFEModel(nn.Module):
         # reportable. 'off' already coerces pos_phi='none', so only the token frame exists there.
         if cfg.gauge_transport in ("frozen", "off"):
             for _frame in (getattr(self.prior_bank, "phi_embed", None),
+                           getattr(self.prior_bank, "phi_inv_embed", None),
                            getattr(self, "pos_phi_free", None)):
                 if _frame is not None:
                     _frame.requires_grad_(False)
@@ -990,7 +1003,7 @@ class VFEModel(nn.Module):
         rope: Optional[torch.Tensor],
         *,
         _content_token_ids: Optional[torch.Tensor] = None,
-    ) -> 'tuple[CompactFactoredTransport | FactoredTransport | RopeTransport, CanonicalFrameContext, CanonicalFrameContext]':
+    ) -> 'tuple[Optional[CompactFactoredTransport | FactoredTransport | RopeTransport], CanonicalFrameContext, CanonicalFrameContext]':
         r"""Build the shared flat transport and the realized routing and value frames.
 
         The routing frame folds RoPE into the vertex factors, :math:`U_i R_i^\top`; the value frame
@@ -998,6 +1011,58 @@ class VFEModel(nn.Module):
         compact head blocks: :math:`\xi_i = U_i^{-1}\mu_i` and
         :math:`C_i = U_i^{-1}\Sigma_i U_i^{-\top}` are the reference moments the projected scorers read.
         """
+        if self.cfg.frame_parameterization == "nongroup_affine_pair":
+            from vfe3.model.frame_actions import nongroup_affine_frame_pair
+
+            n_heads = len(self.group.irrep_dims)
+            head_dim = self.group.irrep_dims[0]
+            shared = self.cfg.gauge_tying == "shared"
+            phi_inv = getattr(beliefs.phi, "_vfe3_nongroup_phi_inv", None)
+            use_unique = (
+                _content_token_ids is not None
+                and self.prior_bank.phi_inv_embed is not None
+                and (phi_inv is None or (not phi_inv.retains_grad and not phi_inv._backward_hooks))
+            )
+            if use_unique:
+                flat_ids = _content_token_ids.reshape(-1)
+                unique_ids, inv_idx = torch.unique(flat_ids, return_inverse=True)
+                u_a, u_b = nongroup_affine_frame_pair(
+                    self.prior_bank.phi_embed[unique_ids],
+                    self.prior_bank.phi_inv_embed[unique_ids],
+                    n_heads, head_dim, shared=shared,
+                )
+                a = u_a[inv_idx].reshape(*_content_token_ids.shape, n_heads, head_dim, head_dim)
+                b = u_b[inv_idx].reshape(*_content_token_ids.shape, n_heads, head_dim, head_dim)
+                mark_gathered_frame_pair(a, b, u_a, u_b)
+                mark_gathered_frame_index(a, b, inv_idx)
+            else:
+                if phi_inv is None:
+                    raise RuntimeError(
+                        "frame_parameterization='nongroup_affine_pair' requires paired inverse-slot frame "
+                        "coordinates (_vfe3_nongroup_phi_inv) on beliefs.phi")
+                a, b = nongroup_affine_frame_pair(
+                    beliefs.phi, phi_inv, n_heads, head_dim, shared=shared)
+            if rope is not None:
+                with torch.autocast(device_type=rope.device.type, enabled=False):
+                    r_blocks = torch.stack(
+                        [rope[:, h * head_dim:(h + 1) * head_dim, h * head_dim:(h + 1) * head_dim]
+                         for h in range(n_heads)],
+                        dim=1,
+                    ).to(a.dtype)                                              # (N, H, d, d) orthogonal R_i
+                    a_rot = a @ r_blocks.transpose(-1, -2)                     # A_i R_i^T
+                    b_rot = r_blocks @ b                                       # R_i B_i
+                frame = CanonicalFrameContext(
+                    forward=a_rot, inverse=b_rot, block_diagonal=True, require_mutual_inverse=False)
+                value_frame = (
+                    CanonicalFrameContext(
+                        forward=a, inverse=b, block_diagonal=True, require_mutual_inverse=False)
+                    if self.cfg.rope_mode == "frame" else frame
+                )
+            else:
+                frame = CanonicalFrameContext(
+                    forward=a, inverse=b, block_diagonal=True, require_mutual_inverse=False)
+                value_frame = frame
+            return None, frame, value_frame
         shared_omega = self._build_shared_flat_transport(
             beliefs, rope, require_vertex_factors=True, _content_token_ids=_content_token_ids)
         frame = self._canonical_frame_context(shared_omega, fold_rope=True, compact=True)
@@ -1028,6 +1093,19 @@ class VFEModel(nn.Module):
         if self.cfg.pos_phi != "none" or self.cfg.rope_mode in _FRAME_ROPE_MODES:
             raise RuntimeError("token_type_frames: the layer-0 frame depends on the position under "
                                f"pos_phi={self.cfg.pos_phi!r} / rope_mode={self.cfg.rope_mode!r}")
+        if self.cfg.frame_parameterization == "nongroup_affine_pair":
+            from vfe3.model.frame_actions import nongroup_affine_frame_pair
+
+            n_heads = len(self.group.irrep_dims)
+            head_dim = self.group.irrep_dims[0]
+            shared = self.cfg.gauge_tying == "shared"
+            a, b = nongroup_affine_frame_pair(
+                self.prior_bank.phi_embed[rows].detach(),
+                self.prior_bank.phi_inv_embed[rows].detach(),
+                n_heads, head_dim, shared=shared,
+            )
+            return CanonicalFrameContext(
+                forward=a, inverse=b, block_diagonal=True, require_mutual_inverse=False)
         from vfe3.inference.e_step import build_belief_transport
 
         phi = self._apply_pos_phi(self._type_frame_coordinates(rows)).detach()          # (1, R, n_gen)
@@ -1105,6 +1183,7 @@ class VFEModel(nn.Module):
             forward=canonical_frame.forward[:, position_slice],
             inverse=canonical_frame.inverse[:, position_slice],
             block_diagonal=canonical_frame.block_diagonal,
+            require_mutual_inverse=canonical_frame.require_mutual_inverse,
         )
 
     @staticmethod
@@ -1122,6 +1201,7 @@ class VFEModel(nn.Module):
             forward=forward[rows].unsqueeze(0),                  # (1, S, H, d, d) or (1, S, K, K)
             inverse=inverse[rows].unsqueeze(0),
             block_diagonal=canonical_frame.block_diagonal,
+            require_mutual_inverse=canonical_frame.require_mutual_inverse,
         )
 
     def _decoder_reads_frame(self) -> bool:
@@ -3039,6 +3119,22 @@ class VFEModel(nn.Module):
         compact = H > 1 and len(set(dims)) == 1 and (
             (layout is not None and group.generator_shape[0] == H * dims[0] ** 2) or head_blocks is not None)
         rope = None if snapshot.rope is None else snapshot.rope.double()   # (N, K, K) frame-space R_i
+        if self.cfg.frame_parameterization == "nongroup_affine_pair":
+            from vfe3.model.frame_actions import nongroup_affine_frame_pair
+
+            d = dims[0]
+            delta_b = getattr(start.phi, "_vfe3_nongroup_phi_inv", None)
+            if delta_b is None:
+                delta_b = self.prior_bank.phi_inv_embed[snapshot.token_ids].detach()
+            _, inverse = nongroup_affine_frame_pair(
+                start.phi.double(), delta_b.double(), H, d, shared=(self.cfg.gauge_tying == "shared"))
+            if rope is not None:
+                inverse = torch.stack([rope[:, h * d:(h + 1) * d, h * d:(h + 1) * d]
+                                       for h in range(H)], dim=1) @ inverse
+            rotation = self._canonical_comparison_rotation(layer, N, device, True) if comparison_rotation else None
+            if rotation is not None:
+                inverse = rotation @ inverse
+            return inverse
         if compact and rope is not None:
             on_block = torch.block_diag(*(torch.ones(d, d, dtype=torch.bool, device=rope.device) for d in dims))
             compact = not bool((rope[..., ~on_block] != 0).any())
@@ -3320,29 +3416,41 @@ class VFEModel(nn.Module):
             unique, inverse = torch.unique(rows, dim=0, return_inverse=True)
             u_phi = unique[:, :n_gen]
             u_right = unique[:, n_gen:] if belief.right_phi is not None else None
-            left = metrics.head_block_algebra(u_phi, group)
-            right = (metrics.head_block_algebra(u_right, group)
-                     if (left is not None and u_right is not None) else None)
-            if left is not None and (u_right is None or right is not None):
-                blocks: List[torch.Tensor] = []                                            # per head (R, d, d)
-                logdets: List[torch.Tensor] = []                                           # per head (R,)
-                for index, M in enumerate(left):
-                    U_h = torch.linalg.matrix_exp(M)
-                    logdet = M.diagonal(dim1=-2, dim2=-1).sum(-1)
-                    if right is not None:
-                        U_h = U_h @ torch.linalg.matrix_exp(right[index])
-                        logdet = logdet + right[index].diagonal(dim1=-2, dim2=-1).sum(-1)
-                    blocks.append(U_h)
-                    logdets.append(logdet)
-                head_logdet = torch.stack(logdets, dim=-1)                                 # (R, H)
-                volume = head_logdet.sum(-1)                                               # (R,) log|det U|
+            if self.cfg.frame_parameterization == "nongroup_affine_pair":
+                from vfe3.model.frame_actions import nongroup_affine_frame_pair
+
+                n_heads = len(group.irrep_dims)
+                d = group.irrep_dims[0]
+                a_blocks, _ = nongroup_affine_frame_pair(
+                    u_phi, u_phi, n_heads, d, shared=(self.cfg.gauge_tying == "shared"))
+                blocks = [a_blocks[:, h] for h in range(n_heads)]                          # per head (R, d, d)
+                head_logdet = torch.stack(
+                    [torch.linalg.slogdet(block).logabsdet for block in blocks], dim=-1)   # (R, H)
+                volume = head_logdet.sum(-1)                                               # (R,)
             else:
-                U = torch.linalg.matrix_exp(group.embed_algebra(u_phi, dtype=torch.float64))
-                if u_right is not None:
-                    U = U @ torch.linalg.matrix_exp(group.embed_algebra(u_right, dtype=torch.float64))
-                blocks = [U[:, start:stop, start:stop] for start, stop in zip(offsets[:-1], offsets[1:])]
-                head_logdet = torch.stack([torch.linalg.slogdet(block).logabsdet for block in blocks], dim=-1)
-                volume = torch.linalg.slogdet(U).logabsdet
+                left = metrics.head_block_algebra(u_phi, group)
+                right = (metrics.head_block_algebra(u_right, group)
+                         if (left is not None and u_right is not None) else None)
+                if left is not None and (u_right is None or right is not None):
+                    blocks = []                                                            # per head (R, d, d)
+                    logdets: List[torch.Tensor] = []                                       # per head (R,)
+                    for index, M in enumerate(left):
+                        U_h = torch.linalg.matrix_exp(M)
+                        logdet = M.diagonal(dim1=-2, dim2=-1).sum(-1)
+                        if right is not None:
+                            U_h = U_h @ torch.linalg.matrix_exp(right[index])
+                            logdet = logdet + right[index].diagonal(dim1=-2, dim2=-1).sum(-1)
+                        blocks.append(U_h)
+                        logdets.append(logdet)
+                    head_logdet = torch.stack(logdets, dim=-1)                             # (R, H)
+                    volume = head_logdet.sum(-1)                                           # (R,) log|det U|
+                else:
+                    U = torch.linalg.matrix_exp(group.embed_algebra(u_phi, dtype=torch.float64))
+                    if u_right is not None:
+                        U = U @ torch.linalg.matrix_exp(group.embed_algebra(u_right, dtype=torch.float64))
+                    blocks = [U[:, start:stop, start:stop] for start, stop in zip(offsets[:-1], offsets[1:])]
+                    head_logdet = torch.stack([torch.linalg.slogdet(block).logabsdet for block in blocks], dim=-1)
+                    volume = torch.linalg.slogdet(U).logabsdet
             out = {}
             # Vertex conditioning: the largest head-block condition max_h s_max / s_min of the realized frame, the
             # quantity phi_frame_condition_max bounds (the transports act per head; audit 2026-10-12 round 2,

@@ -87,6 +87,7 @@ def fully_gauge_covariant_overrides(
             f"(decode_coordinates='reference' admits {_REFERENCE_DECODE_MODES}); choose one of those decoders")
     wanted: Dict[str, Any] = {
         "gauge_transport":           "on",
+        "frame_parameterization":    "group_exp",
         "decode_coordinates":        "reference",
         "sigma_max":                 None,
         "phi_mstep_max_matrix_norm": None,

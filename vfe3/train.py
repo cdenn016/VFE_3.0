@@ -271,8 +271,11 @@ def build_optimizer(
     # by base AdamW.
     phi_group = None
     if pb.phi_embed is not None:
+        phi_params = [pb.phi_embed]
+        if getattr(pb, "phi_inv_embed", None) is not None:
+            phi_params.append(pb.phi_inv_embed)
         phi_group = {
-            "params": [pb.phi_embed],
+            "params": phi_params,
             "lr": cfg.m_phi_lr,
             "weight_decay": cfg.phi_weight_decay,
             "role": "phi",
@@ -2855,7 +2858,7 @@ def _parameter_group(
         return "mu_embed"
     if name in ("prior_bank.sigma_log_embed", "prior_bank.sigma_chol_embed"):
         return "sigma_log_embed"                  # sigma_chol_embed: the block_cholesky prior covariance table
-    if name == "prior_bank.phi_embed":
+    if name in ("prior_bank.phi_embed", "prior_bank.phi_inv_embed"):
         return "phi_embed"
     if name == "pos_phi_free":
         return "pos_phi"

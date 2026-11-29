@@ -1017,9 +1017,14 @@ The model is the projected-predictive route with Gaussian-KL routing, the diagon
 family on six $\mathrm{GL}(32)$ frame blocks, the exponential content chart, the attention
 residual, a coordinate block MLP of expansion 8 with covariance passthrough, the chunked
 diagonal decoder ($\tau=0.1$, unigram prior) and no decay on the stored covariance. The
-optimizer is per-group AdamW (prior means 0.02, frames 0.002, score 0.0075, content 0.001,
-MLP 0.0025) with 250 warmup steps, cosine decay to zero, weight decay 0.06 and 0.2 on the
-frames. The run had no skipped updates and no numerical fallbacks. Its validation CE (3.200)
+prior tables (`mu_embed`, `sigma_log_embed`) step by the stateless Gaussian-Fisher update
+(`m_table_update_mode="fisher"`, `TableFisherAdamW` at `m_table_fisher_lr=0.125`, trust
+radius `m_table_fisher_trust_radius=0.5`, unclipped, with `m_p_mu_lr=0.02` and
+`m_p_sigma_lr=0.001` supplying the cosine schedule factor only); the remaining groups run
+per-group AdamW (frames 0.002, untied decode bank 0.005/0.001, score 0.0075, content 0.001,
+MLP 0.0025, LayerNorm 0.003) with 250 warmup steps, cosine decay to zero, weight decay 0.06
+(0.2 on the frames, 0 on the tables and score maps), and post-step frame condition bound
+`phi_frame_condition_max=20`. The run had no skipped updates and no numerical fallbacks. Its validation CE (3.200)
 sits 0.545 nats above the CE of its fixed 32,768-target training sample scored under the same
 evaluation protocol (2.655): this train-sample gap is `generalization_gap_fixed` in `metrics.csv`,
 `final_val_ce` minus `train_sample_ce_final` in `summary.json`. At eight epochs the run has

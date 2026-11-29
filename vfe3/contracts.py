@@ -227,15 +227,20 @@ def _gathered_source(forward: torch.Tensor, inverse: torch.Tensor) -> Optional[T
 class CanonicalFrameContext:
     """Realized vertex factors: (..., K, K), or (..., H, d, d) when block_diagonal."""
 
-    forward:        torch.Tensor
-    inverse:        torch.Tensor
-    block_diagonal: bool = False
+    forward:                torch.Tensor
+    inverse:                torch.Tensor
+    block_diagonal:         bool = False
+    require_mutual_inverse: bool = True
 
     @torch.no_grad()
     def __post_init__(self) -> None:
         if type(self.block_diagonal) is not bool:
             raise _FrameFlagTypeError(
                 f"canonical block_diagonal must be a bool, got {type(self.block_diagonal).__name__}")
+        if type(self.require_mutual_inverse) is not bool:
+            raise _FrameFlagTypeError(
+                "canonical require_mutual_inverse must be a bool, got "
+                f"{type(self.require_mutual_inverse).__name__}")
         if self.block_diagonal and (self.forward.dim() < 3 or self.forward.shape[-3] < 1):
             raise ValueError("compact canonical frames require a nonempty head axis")
         if self.forward.shape != self.inverse.shape:
@@ -261,14 +266,21 @@ class CanonicalFrameContext:
         # while attempting a data-dependent finiteness/inverse check here.
         if self.forward.device.type == "meta":
             return
-        # Every verdict is computed on device and read back in ONE host transfer (audit 2026-10-07
-        # F02/F60); the checks still fail closed in their original order with their original messages.
-        validation_dtype = torch.float64
         # A pair its producer gathered from unique token rows (mark_gathered_frame_pair) is validated
         # on those rows: the residual and scale maxima and the product finiteness are the same values,
         # at the unique-token instead of the occurrence count (audit 2026-10-09 #41).
         source = _gathered_source(self.forward, self.inverse) if self.block_diagonal else None
         validated_forward, validated_inverse = (self.forward, self.inverse) if source is None else source
+        if not self.require_mutual_inverse:
+            # Non-group two-matrix affine pair (A_i, B_i): validate finiteness only, without enforcing B A = I.
+            flags = torch.stack((
+                torch.isfinite(validated_forward).all() & torch.isfinite(validated_inverse).all(),
+            ))
+            host_check(flags, self._nongroup_frame_verdict)
+            return
+        # Every verdict is computed on device and read back in ONE host transfer (audit 2026-10-07
+        # F02/F60); the checks still fail closed in their original order with their original messages.
+        validation_dtype = torch.float64
         validation_forward = validated_forward.to(dtype=validation_dtype)
         validation_inverse = validated_inverse.to(dtype=validation_dtype)
         block_dim = self.forward.shape[-1]
@@ -313,6 +325,11 @@ class CanonicalFrameContext:
         # The verdict only raises, so inside deferred_host_checks it joins the next mandatory host read.
         policy = torch.get_float32_matmul_precision()
         host_check(flags, lambda host: self._frame_verdict(host, residual, tolerance, policy))
+
+    def _nongroup_frame_verdict(self, host: List[bool]) -> None:
+        """Raise when a non-group frame pair contains non-finite entries."""
+        if not host[0]:
+            raise ValueError("canonical frame factors must contain only finite values")
 
     def _frame_verdict(self, host: List[bool], residual: torch.Tensor, tolerance: torch.Tensor,
                        policy: str) -> None:
@@ -362,6 +379,7 @@ def trusted_identity_context(
     object.__setattr__(context, "forward", identity)
     object.__setattr__(context, "inverse", identity)
     object.__setattr__(context, "block_diagonal", block_diagonal)
+    object.__setattr__(context, "require_mutual_inverse", True)
     return context
 
 
@@ -394,6 +412,7 @@ def trusted_dense_frame_context(
     object.__setattr__(context, "forward", forward)
     object.__setattr__(context, "inverse", inverse)
     object.__setattr__(context, "block_diagonal", False)
+    object.__setattr__(context, "require_mutual_inverse", validated.require_mutual_inverse)
     return context
 
 
