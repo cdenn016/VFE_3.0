@@ -14,6 +14,16 @@ import colab_experiments as ce
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
+@pytest.fixture(autouse=True)
+def _clear_colab_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep tests hermetic when launched from a shell or notebook setting VFE3_COLAB_*."""
+    import os
+
+    for key in list(os.environ):
+        if key.startswith("VFE3_COLAB_"):
+            monkeypatch.delenv(key, raising=False)
+
+
 def _write_fake_run(
     parent_dir: Path,
     folder_name: str,
