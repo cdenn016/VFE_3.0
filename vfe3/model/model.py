@@ -1011,24 +1011,28 @@ class VFEModel(nn.Module):
         compact head blocks: :math:`\xi_i = U_i^{-1}\mu_i` and
         :math:`C_i = U_i^{-1}\Sigma_i U_i^{-\top}` are the reference moments the projected scorers read.
         """
-        if self.cfg.frame_parameterization == "nongroup_affine_pair":
-            from vfe3.model.frame_actions import nongroup_affine_frame_pair
+        if self.cfg.frame_parameterization != "group_exp":
+            from vfe3.model.frame_actions import nongroup_frame_pair
 
+            mode = self.cfg.frame_parameterization
             n_heads = len(self.group.irrep_dims)
             head_dim = self.group.irrep_dims[0]
             shared = self.cfg.gauge_tying == "shared"
             phi_inv = getattr(beliefs.phi, "_vfe3_nongroup_phi_inv", None)
+            needs_inv_table = mode == "nongroup_affine_pair"
             use_unique = (
                 _content_token_ids is not None
-                and self.prior_bank.phi_inv_embed is not None
+                and (not needs_inv_table or self.prior_bank.phi_inv_embed is not None)
                 and (phi_inv is None or (not phi_inv.retains_grad and not phi_inv._backward_hooks))
             )
             if use_unique:
                 flat_ids = _content_token_ids.reshape(-1)
                 unique_ids, inv_idx = torch.unique(flat_ids, return_inverse=True)
-                u_a, u_b = nongroup_affine_frame_pair(
+                u_phi_inv = self.prior_bank.phi_inv_embed[unique_ids] if needs_inv_table else None
+                u_a, u_b = nongroup_frame_pair(
+                    mode,
                     self.prior_bank.phi_embed[unique_ids],
-                    self.prior_bank.phi_inv_embed[unique_ids],
+                    u_phi_inv,
                     n_heads, head_dim, shared=shared,
                 )
                 a = u_a[inv_idx].reshape(*_content_token_ids.shape, n_heads, head_dim, head_dim)
@@ -1036,12 +1040,8 @@ class VFEModel(nn.Module):
                 mark_gathered_frame_pair(a, b, u_a, u_b)
                 mark_gathered_frame_index(a, b, inv_idx)
             else:
-                if phi_inv is None:
-                    raise RuntimeError(
-                        "frame_parameterization='nongroup_affine_pair' requires paired inverse-slot frame "
-                        "coordinates (_vfe3_nongroup_phi_inv) on beliefs.phi")
-                a, b = nongroup_affine_frame_pair(
-                    beliefs.phi, phi_inv, n_heads, head_dim, shared=shared)
+                a, b = nongroup_frame_pair(
+                    mode, beliefs.phi, phi_inv, n_heads, head_dim, shared=shared)
             if rope is not None:
                 with torch.autocast(device_type=rope.device.type, enabled=False):
                     r_blocks = torch.stack(
@@ -1093,15 +1093,21 @@ class VFEModel(nn.Module):
         if self.cfg.pos_phi != "none" or self.cfg.rope_mode in _FRAME_ROPE_MODES:
             raise RuntimeError("token_type_frames: the layer-0 frame depends on the position under "
                                f"pos_phi={self.cfg.pos_phi!r} / rope_mode={self.cfg.rope_mode!r}")
-        if self.cfg.frame_parameterization == "nongroup_affine_pair":
-            from vfe3.model.frame_actions import nongroup_affine_frame_pair
+        if self.cfg.frame_parameterization != "group_exp":
+            from vfe3.model.frame_actions import nongroup_frame_pair
 
+            mode = self.cfg.frame_parameterization
             n_heads = len(self.group.irrep_dims)
             head_dim = self.group.irrep_dims[0]
             shared = self.cfg.gauge_tying == "shared"
-            a, b = nongroup_affine_frame_pair(
+            delta_b = (
+                self.prior_bank.phi_inv_embed[rows].detach()
+                if mode == "nongroup_affine_pair" else None
+            )
+            a, b = nongroup_frame_pair(
+                mode,
                 self.prior_bank.phi_embed[rows].detach(),
-                self.prior_bank.phi_inv_embed[rows].detach(),
+                delta_b,
                 n_heads, head_dim, shared=shared,
             )
             return CanonicalFrameContext(
@@ -3119,15 +3125,19 @@ class VFEModel(nn.Module):
         compact = H > 1 and len(set(dims)) == 1 and (
             (layout is not None and group.generator_shape[0] == H * dims[0] ** 2) or head_blocks is not None)
         rope = None if snapshot.rope is None else snapshot.rope.double()   # (N, K, K) frame-space R_i
-        if self.cfg.frame_parameterization == "nongroup_affine_pair":
-            from vfe3.model.frame_actions import nongroup_affine_frame_pair
+        if self.cfg.frame_parameterization != "group_exp":
+            from vfe3.model.frame_actions import nongroup_frame_pair
 
+            mode = self.cfg.frame_parameterization
             d = dims[0]
-            delta_b = getattr(start.phi, "_vfe3_nongroup_phi_inv", None)
-            if delta_b is None:
-                delta_b = self.prior_bank.phi_inv_embed[snapshot.token_ids].detach()
-            _, inverse = nongroup_affine_frame_pair(
-                start.phi.double(), delta_b.double(), H, d, shared=(self.cfg.gauge_tying == "shared"))
+            delta_b: Optional[torch.Tensor] = None
+            if mode == "nongroup_affine_pair":
+                delta_b = getattr(start.phi, "_vfe3_nongroup_phi_inv", None)
+                if delta_b is None:
+                    delta_b = self.prior_bank.phi_inv_embed[snapshot.token_ids].detach()
+                delta_b = delta_b.double()
+            _, inverse = nongroup_frame_pair(
+                mode, start.phi.double(), delta_b, H, d, shared=(self.cfg.gauge_tying == "shared"))
             if rope is not None:
                 inverse = torch.stack([rope[:, h * d:(h + 1) * d, h * d:(h + 1) * d]
                                        for h in range(H)], dim=1) @ inverse
@@ -3416,13 +3426,15 @@ class VFEModel(nn.Module):
             unique, inverse = torch.unique(rows, dim=0, return_inverse=True)
             u_phi = unique[:, :n_gen]
             u_right = unique[:, n_gen:] if belief.right_phi is not None else None
-            if self.cfg.frame_parameterization == "nongroup_affine_pair":
-                from vfe3.model.frame_actions import nongroup_affine_frame_pair
+            if self.cfg.frame_parameterization != "group_exp":
+                from vfe3.model.frame_actions import nongroup_frame_pair
 
+                mode = self.cfg.frame_parameterization
                 n_heads = len(group.irrep_dims)
                 d = group.irrep_dims[0]
-                a_blocks, _ = nongroup_affine_frame_pair(
-                    u_phi, u_phi, n_heads, d, shared=(self.cfg.gauge_tying == "shared"))
+                a_blocks, _ = nongroup_frame_pair(
+                    mode, u_phi, u_phi if mode == "nongroup_affine_pair" else None,
+                    n_heads, d, shared=(self.cfg.gauge_tying == "shared"))
                 blocks = [a_blocks[:, h] for h in range(n_heads)]                          # per head (R, d, d)
                 head_logdet = torch.stack(
                     [torch.linalg.slogdet(block).logabsdet for block in blocks], dim=-1)   # (R, H)

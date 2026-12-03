@@ -155,13 +155,27 @@ def test_embedded_base_configs_valid_and_match_archives_if_present() -> None:
 
 def test_all_training_suites_build_and_validate_configs() -> None:
     # 1. tier1_nongroup
-    ng_specs = ce.build_suite_specs("tier1_nongroup", compute_counts=False)
+    ng_specs = ce.build_suite_specs("tier1_nongroup", compute_counts=True)
     slugs = [s.arm_slug for s in ng_specs]
-    assert slugs == ["evaluated", "nongroup_affine_pair"]
-    assert ng_specs[0].cfg.frame_parameterization == "group_exp"
-    assert ng_specs[1].cfg.frame_parameterization == "nongroup_affine_pair"
-    assert ng_specs[1].seeds == [(6, 3), (23, 23), (54, 54)]
-    assert ng_specs[1].cfg.checkpoint_interval == 3000
+    assert slugs == [
+        "evaluated",
+        "nongroup_affine_signed",
+        "nongroup_lowrank_pair",
+        "nongroup_affine_pair",
+    ]
+    by_slug = {s.arm_slug: s for s in ng_specs}
+    assert by_slug["evaluated"].cfg.frame_parameterization == "group_exp"
+    assert by_slug["nongroup_affine_signed"].cfg.frame_parameterization == "nongroup_affine_signed"
+    assert by_slug["nongroup_lowrank_pair"].cfg.frame_parameterization == "nongroup_lowrank_pair"
+    assert by_slug["nongroup_affine_pair"].cfg.frame_parameterization == "nongroup_affine_pair"
+    # Exact 1:1 parameter parity for evaluated, nongroup_affine_signed, and nongroup_lowrank_pair.
+    assert by_slug["evaluated"].params["total"] == 233_557_504
+    assert by_slug["nongroup_affine_signed"].params["total"] == by_slug["evaluated"].params["total"]
+    assert by_slug["nongroup_lowrank_pair"].params["total"] == by_slug["evaluated"].params["total"]
+    assert by_slug["nongroup_affine_pair"].params["total"] > by_slug["evaluated"].params["total"]
+    for sp in ng_specs:
+        assert sp.seeds == [(6, 3), (23, 23), (54, 54)]
+        assert sp.cfg.checkpoint_interval == 3000
 
     # 2. tier1_covariant_rest
     rest_specs = ce.build_suite_specs("tier1_covariant_rest", compute_counts=False)
@@ -224,7 +238,7 @@ def test_dry_run_mode_validates_all_suites_without_training(tmp_path: Path) -> N
     )
     assert result["dry_run"] is True
     assert result["suite"] == "all"
-    assert result["n_specs"] == 17
+    assert result["n_specs"] == 19
     assert not (tmp_path / "local").exists()
 
     ph_result = ce.run_suite(

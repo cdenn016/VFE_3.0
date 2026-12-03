@@ -77,7 +77,17 @@ _apply_config_notice_filter()
 # phi always uses exact group-product composition. Encode/decode modes likewise use their
 # registries. The static tuples below are the remaining seams WITHOUT a registry.
 _VALID_GAUGE_TRANSPORT     = ("on", "off", "frozen")
-_VALID_FRAME_PARAMETERIZATIONS = ("group_exp", "nongroup_affine_pair")
+_VALID_FRAME_PARAMETERIZATIONS = (
+    "group_exp",
+    "nongroup_affine_pair",
+    "nongroup_affine_signed",
+    "nongroup_lowrank_pair",
+)
+_NONGROUP_FRAME_PARAMETERIZATIONS = (
+    "nongroup_affine_pair",
+    "nongroup_affine_signed",
+    "nongroup_lowrank_pair",
+)
 # Supported structure groups on the projected routes (so_n takes group_n and irrep_spec, one irrep
 # block per head, blocks may differ in size). The retired names are refused.
 _RETIRED_GAUGE_GROUPS      = frozenset({"glk", "tied_block_glk", "so_k", "sp", "sp_n"})
@@ -498,14 +508,19 @@ class VFE3Config:
     #   frozen  a random fixed frame: keeps phi_scale, coerces m_phi_lr=0 (same parameter count as "on")
     gauge_transport:                  str             = "on"
 
-    # "group_exp" | "nongroup_affine_pair"
+    # "group_exp" | "nongroup_affine_pair" | "nongroup_affine_signed" | "nongroup_lowrank_pair"
     # Parameterization of the per-type vertex frame pair (U_i, U_i^{-1}) -> (A_i, B_i):
-    #   group_exp             one Lie-algebra table phi_embed mapped via U = exp(phi.G), U^{-1} = exp(-phi.G) (default)
-    #   nongroup_affine_pair  falsifying non-group control: two independent unconstrained block-diagonal delta tables
-    #                         phi_embed (Delta A) and phi_inv_embed (Delta B) yielding forward_frame = I + Delta A
-    #                         and inverse_frame = I + Delta B with zero matrix_exp and zero B = A^{-1} coupling.
-    #                         only: gauge_group="block_glk", encode_mode="per_token", pos_phi="none",
-    #                         m_phi_update_mode="adamw", phi_frame_condition_max=None, phi_mstep_max_matrix_norm=None
+    #   group_exp               one Lie-algebra table phi_embed mapped via U = exp(phi.G), U^{-1} = exp(-phi.G) (default)
+    #   nongroup_affine_pair    two independent unconstrained block-diagonal delta tables phi_embed (Delta A) and
+    #                           phi_inv_embed (Delta B) yielding forward_frame = I + Delta A, inverse_frame = I + Delta B
+    #                           (zero matrix_exp, zero B = A^{-1} coupling; adds +V*n_gen params via phi_inv_embed)
+    #   nongroup_affine_signed  parameter-matched (1:1 with group_exp, single phi_embed table, no phi_inv_embed):
+    #                           forward_frame = I + Delta, inverse_frame = I - Delta (zero matrix_exp, BA = I - Delta^2 != I)
+    #   nongroup_lowrank_pair   parameter-matched (1:1 with group_exp, single phi_embed table, requires head_dim % 4 == 0):
+    #                           packs four (d, d/4) factors (L_a, R_a, L_b, R_b) per block -> A = I + L_a R_a^T,
+    #                           B = I + L_b R_b^T (completely independent A and B, zero shared params, zero matrix_exp)
+    # All three non-group modes require: gauge_group="block_glk", encode_mode="per_token", pos_phi="none",
+    # m_phi_update_mode="adamw", phi_frame_condition_max=None, phi_mstep_max_matrix_norm=None.
     frame_parameterization:           str             = "group_exp"
 
     # so_n and su_n only (None for every other group). group_n is the N of SO(N) (int >= 2) or SU(N)
@@ -1624,7 +1639,7 @@ class VFE3Config:
             )
 
         _require(self.frame_parameterization, _VALID_FRAME_PARAMETERIZATIONS, "frame_parameterization")
-        if self.frame_parameterization == "nongroup_affine_pair":
+        if self.frame_parameterization in _NONGROUP_FRAME_PARAMETERIZATIONS:
             nongroup_problems = []
             if self.gauge_group != "block_glk":
                 nongroup_problems.append(f"gauge_group='block_glk' (got {self.gauge_group!r})")
@@ -1645,9 +1660,17 @@ class VFE3Config:
                 nongroup_problems.append(
                     f"phi_mstep_max_matrix_norm=None (chart norm projection acts on Lie-algebra exp(phi); got "
                     f"{self.phi_mstep_max_matrix_norm!r})")
+            if self.frame_parameterization == "nongroup_lowrank_pair":
+                if self.n_heads >= 1 and self.embed_dim % self.n_heads == 0:
+                    head_dim = self.embed_dim // self.n_heads
+                    if head_dim < 4 or head_dim % 4 != 0:
+                        nongroup_problems.append(
+                            f"head_dim=embed_dim//n_heads divisible by 4 for rank=d//4 exact param parity "
+                            f"(got head_dim={head_dim})")
             if nongroup_problems:
                 raise ValueError(
-                    "frame_parameterization='nongroup_affine_pair' requires " + "; ".join(nongroup_problems))
+                    f"frame_parameterization={self.frame_parameterization!r} requires "
+                    + "; ".join(nongroup_problems))
 
         # model structure
         for name in ("vocab_size", "embed_dim", "max_seq_len", "n_heads"):
@@ -3036,9 +3059,9 @@ class VFE3Config:
             mark(("frame_inverse_adjoint_precision",),
                  f"gauge_transport={self.gauge_transport!r} severs the frame tables from autograd, so no frame "
                  "inverse takes a gradient")
-        if self.frame_parameterization == "nongroup_affine_pair":
+        if self.frame_parameterization in _NONGROUP_FRAME_PARAMETERIZATIONS:
             mark(("transport_chart_max_norm", "frame_pair_escalation_tol", "frame_inverse_adjoint_precision"),
-                 "frame_parameterization='nongroup_affine_pair' builds unconstrained (I + Delta A, I + Delta B) "
+                 f"frame_parameterization={self.frame_parameterization!r} builds unconstrained non-group frames "
                  "without matrix_exp or inverse-pair coupling")
         if (self.prior_covariance_table == "block_cholesky"
                 and (self.decode_mode == "linear" or not self.untie_decode_bank)):

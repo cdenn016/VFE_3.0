@@ -280,6 +280,108 @@ def nongroup_affine_frame_pair(
     return forward, inverse
 
 
+def nongroup_signed_frame_pair(
+    delta:    torch.Tensor,                        # (..., n_gen) Delta A coordinates
+    n_heads:  int,                                 # H
+    head_dim: int,                                 # d
+    *,
+    shared:   bool = False,                        # gauge_tying='shared': one (d, d) block expanded to H heads
+) -> Tuple[torch.Tensor, torch.Tensor]:            # (..., H, d, d) forward = I + Delta, inverse = I - Delta
+    r"""Build a parameter-matched non-group block-diagonal pair :math:`(A, B) = (I + \Delta, I - \Delta)`.
+
+    Exact 1:1 parameter parity with ``group_exp`` (one ``phi_embed`` table, no ``phi_inv_embed``), zero
+    ``matrix_exp``, zero ``linalg.inv``, and no inverse closure (:math:`BA = I - \Delta^2 \neq I`).
+    """
+    dtype = _work_dtype(delta)
+    lead = delta.shape[:-1]
+    with torch.autocast(device_type=delta.device.type, enabled=False):
+        df = delta.to(dtype)
+        eye = torch.eye(head_dim, dtype=dtype, device=df.device)
+        if shared:
+            expected = head_dim * head_dim
+            if df.shape[-1] != expected:
+                raise ValueError(
+                    f"shared nongroup_affine_signed expects n_gen={expected}, got {df.shape[-1]}")
+            block = df.reshape(*lead, 1, head_dim, head_dim)
+            forward = (eye + block).expand(*lead, n_heads, head_dim, head_dim)
+            inverse = (eye - block).expand(*lead, n_heads, head_dim, head_dim)
+        else:
+            expected = n_heads * head_dim * head_dim
+            if df.shape[-1] != expected:
+                raise ValueError(
+                    f"per-head nongroup_affine_signed expects n_gen={expected}, got {df.shape[-1]}")
+            block = df.reshape(*lead, n_heads, head_dim, head_dim)
+            forward = eye + block
+            inverse = eye - block
+    return forward, inverse
+
+
+def nongroup_lowrank_frame_pair(
+    coords:   torch.Tensor,                        # (..., n_gen) packed (L_a, R_a, L_b, R_b) per block
+    n_heads:  int,                                 # H
+    head_dim: int,                                 # d (must be divisible by 4 -> rank r = d // 4)
+    *,
+    shared:   bool = False,                        # gauge_tying='shared': one (d, d) block expanded to H heads
+) -> Tuple[torch.Tensor, torch.Tensor]:            # (..., H, d, d) forward = I + L_a R_a^T, inverse = I + L_b R_b^T
+    r"""Build a parameter-matched independent non-group pair :math:`(I + L_a R_a^\top, I + L_b R_b^\top)`.
+
+    With rank :math:`r = d/4`, the four factors :math:`(L_a, R_a, L_b, R_b) \in (\mathbb{R}^{d\times r})^4`
+    occupy exactly :math:`4 d r = d^2` scalars per block—exact 1:1 parameter parity with ``group_exp`` inside
+    the existing ``phi_embed`` table—while keeping :math:`A` and :math:`B` completely independent (zero shared
+    parameters, zero ``matrix_exp``, zero ``linalg.inv``).
+    """
+    if head_dim < 4 or head_dim % 4 != 0:
+        raise ValueError(f"nongroup_lowrank_frame_pair requires head_dim divisible by 4, got {head_dim}")
+    rank = head_dim // 4
+    dtype = _work_dtype(coords)
+    lead = coords.shape[:-1]
+    with torch.autocast(device_type=coords.device.type, enabled=False):
+        c = coords.to(dtype)
+        eye = torch.eye(head_dim, dtype=dtype, device=c.device)
+        if shared:
+            expected = head_dim * head_dim
+            if c.shape[-1] != expected:
+                raise ValueError(
+                    f"shared nongroup_lowrank_pair expects n_gen={expected}, got {c.shape[-1]}")
+            packed = c.reshape(*lead, 1, 4, head_dim, rank)
+            la, ra, lb, rb = packed.unbind(dim=-3)
+            forward = (eye + la @ ra.transpose(-1, -2)).expand(*lead, n_heads, head_dim, head_dim)
+            inverse = (eye + lb @ rb.transpose(-1, -2)).expand(*lead, n_heads, head_dim, head_dim)
+        else:
+            expected = n_heads * head_dim * head_dim
+            if c.shape[-1] != expected:
+                raise ValueError(
+                    f"per-head nongroup_lowrank_pair expects n_gen={expected}, got {c.shape[-1]}")
+            packed = c.reshape(*lead, n_heads, 4, head_dim, rank)
+            la, ra, lb, rb = packed.unbind(dim=-3)
+            forward = eye + la @ ra.transpose(-1, -2)
+            inverse = eye + lb @ rb.transpose(-1, -2)
+    return forward, inverse
+
+
+def nongroup_frame_pair(
+    mode:          str,
+    delta_forward: torch.Tensor,
+    delta_inverse: Optional[torch.Tensor],
+    n_heads:       int,
+    head_dim:      int,
+    *,
+    shared:        bool = False,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    r"""Dispatch any non-group ``frame_parameterization`` mode to its ``(forward, inverse)`` block pair."""
+    if mode == "nongroup_affine_pair":
+        if delta_inverse is None:
+            raise RuntimeError(
+                "frame_parameterization='nongroup_affine_pair' requires paired inverse-slot frame "
+                "coordinates (_vfe3_nongroup_phi_inv) on beliefs.phi")
+        return nongroup_affine_frame_pair(delta_forward, delta_inverse, n_heads, head_dim, shared=shared)
+    if mode == "nongroup_affine_signed":
+        return nongroup_signed_frame_pair(delta_forward, n_heads, head_dim, shared=shared)
+    if mode == "nongroup_lowrank_pair":
+        return nongroup_lowrank_frame_pair(delta_forward, n_heads, head_dim, shared=shared)
+    raise ValueError(f"Unknown non-group frame_parameterization: {mode!r}")
+
+
 def identity_frame(frame: Any) -> Any:             # CanonicalFrameContext -> CanonicalFrameContext
     r"""The identity frame in ``frame``'s layout, dtype and device (an expanded view, no copy).
 

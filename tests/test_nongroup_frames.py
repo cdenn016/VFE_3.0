@@ -1,4 +1,4 @@
-"""CPU unit tests for the opt-in non-group two-matrix frame control (``frame_parameterization='nongroup_affine_pair'``)."""
+"""CPU unit tests for opt-in non-group frame controls (``nongroup_affine_pair``, ``nongroup_affine_signed``, ``nongroup_lowrank_pair``)."""
 
 from __future__ import annotations
 
@@ -432,3 +432,232 @@ def test_nongroup_config_validation_and_serialization() -> None:
     bad[0, 0, 0, 0] = float("nan")
     with pytest.raises(ValueError, match="finite"):
         CanonicalFrameContext(bad, b, block_diagonal=True, require_mutual_inverse=False)
+
+
+# ------------------------------------------------------------------------------------------------
+# Parameter-matched non-group controls: nongroup_affine_signed and nongroup_lowrank_pair
+# ------------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("mode", ["nongroup_affine_signed", "nongroup_lowrank_pair"])
+def test_param_matched_nongroup_exact_parity_and_init_scale(mode: str) -> None:
+    """Both matched non-group modes have exact 1:1 parameter parity with ``group_exp`` and no ``phi_inv_embed``."""
+    cfg_group = _nongroup_cfg(frame_parameterization="group_exp")
+    cfg_mode = _nongroup_cfg(frame_parameterization=mode)
+
+    torch.manual_seed(17)
+    m_group = VFEModel(cfg_group)
+    torch.manual_seed(17)
+    m_mode = VFEModel(cfg_mode)
+
+    assert "prior_bank.phi_inv_embed" not in m_mode.state_dict()
+    assert m_mode.prior_bank.phi_inv_embed is None
+    assert list(m_group.state_dict().keys()) == list(m_mode.state_dict().keys())
+    assert sum(p.numel() for p in m_mode.parameters()) == sum(p.numel() for p in m_group.parameters())
+    assert torch.equal(m_group.prior_bank.mu_embed, m_mode.prior_bank.mu_embed)
+    assert torch.equal(m_group.prior_bank.output_proj_weight, m_mode.prior_bank.output_proj_weight)
+
+    rows = torch.arange(cfg_mode.vocab_size)
+    frame = m_mode.token_type_frames(rows)
+    assert frame.block_diagonal is True
+    assert frame.require_mutual_inverse is False
+    eye = torch.eye(cfg_mode.d_head).expand_as(frame.forward)
+
+    if mode == "nongroup_affine_signed":
+        # A = I + Delta, B = I - Delta -> A + B == 2 I and B @ A = I - Delta^2 != I.
+        assert torch.allclose(frame.forward + frame.inverse, 2.0 * eye, atol=1e-6)
+        assert (frame.inverse @ frame.forward - eye).abs().max().item() > 1e-4
+    else:
+        # Independent low-rank perturbations at init: A + B != 2 I and B @ A != I.
+        assert not torch.allclose(frame.forward + frame.inverse, 2.0 * eye, atol=1e-4)
+        assert (frame.inverse @ frame.forward - eye).abs().max().item() > 1e-4
+
+    # At phi_scale=0.0, exact (I, I) at init.
+    m_zero = VFEModel(_nongroup_cfg(frame_parameterization=mode, phi_scale=0.0))
+    f_zero = m_zero.token_type_frames(rows)
+    assert torch.equal(f_zero.forward, eye)
+    assert torch.equal(f_zero.inverse, eye)
+
+
+def test_nongroup_lowrank_init_std_matches_phi_scale_at_small_scale() -> None:
+    """``nongroup_lowrank_pair`` rescales factors so entrywise std of ``L @ R^T`` matches ``phi_scale``."""
+    phi_scale = 0.001
+    cfg = _nongroup_cfg(
+        vocab_size=256,
+        embed_dim=32,
+        n_heads=2,  # head_dim=16 -> rank=4
+        frame_parameterization="nongroup_lowrank_pair",
+        phi_scale=phi_scale,
+    )
+    torch.manual_seed(101)
+    model = VFEModel(cfg)
+    rows = torch.arange(cfg.vocab_size)
+    frame = model.token_type_frames(rows)
+    eye = torch.eye(cfg.d_head).expand_as(frame.forward)
+    std_a = (frame.forward - eye).std().item()
+    std_b = (frame.inverse - eye).std().item()
+    assert 0.7 * phi_scale < std_a < 1.3 * phi_scale
+    assert 0.7 * phi_scale < std_b < 1.3 * phi_scale
+
+
+def test_nongroup_lowrank_independent_slot_sensitivity_and_gradients() -> None:
+    """In ``nongroup_lowrank_pair``, (L_a, R_a) and (L_b, R_b) act independently on forward vs. inverse slots."""
+    cfg = _nongroup_cfg(
+        family="gaussian_frame_diagonal",
+        decode_mode="diagonal_chunked",
+        block_coordinates="reference",
+        decode_coordinates="reference",
+        frame_parameterization="nongroup_lowrank_pair",
+        phi_scale=0.05,
+    )
+    torch.manual_seed(37)
+    model = VFEModel(cfg)
+    tokens, targets = _sample_batch(cfg)
+    h, d, r = cfg.n_heads, cfg.d_head, cfg.d_head // 4
+
+    with torch.no_grad():
+        base_logits = model(tokens).clone()
+        packed = model.prior_bank.phi_embed.view(cfg.vocab_size, h, 4, d, r)
+        # Perturb forward factors (L_a, R_a) only -> indices 0, 1.
+        packed[:, :, :2].add_(0.08)
+        after_a_logits = model(tokens).clone()
+        packed[:, :, :2].sub_(0.08)
+        # Perturb inverse factors (L_b, R_b) only -> indices 2, 3.
+        packed[:, :, 2:].add_(0.08)
+        after_b_logits = model(tokens).clone()
+        packed[:, :, 2:].sub_(0.08)
+
+    assert not torch.allclose(base_logits, after_a_logits)
+    assert not torch.allclose(base_logits, after_b_logits)
+    assert not torch.allclose(after_a_logits, after_b_logits)
+
+    _, loss, _ = model(tokens, targets)
+    loss.backward()
+    g_packed = model.prior_bank.phi_embed.grad.view(cfg.vocab_size, h, 4, d, r)
+    assert torch.isfinite(g_packed).all()
+    for slot in range(4):
+        assert g_packed[:, :, slot].abs().max().item() > 0.0
+
+
+@pytest.mark.parametrize("mode", ["nongroup_affine_signed", "nongroup_lowrank_pair"])
+def test_param_matched_nongroup_zero_matrix_exp_and_zero_linalg_inv(
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    """Matched non-group modes execute zero ``matrix_exp`` and zero ``linalg.inv`` across all paths."""
+    def _forbid(name: str):
+        def _boom(*args, **kwargs):
+            raise AssertionError(f"{name} must not be called under frame_parameterization={mode!r}")
+        return _boom
+
+    monkeypatch.setattr(torch.linalg, "matrix_exp", _forbid("torch.linalg.matrix_exp"))
+    monkeypatch.setattr(torch, "matrix_exp", _forbid("torch.matrix_exp"))
+    monkeypatch.setattr(torch.linalg, "inv", _forbid("torch.linalg.inv"))
+    monkeypatch.setattr(torch.linalg, "inv_ex", _forbid("torch.linalg.inv_ex"))
+
+    for extra in (
+        dict(decode_mode="linear", block_coordinates="local", decode_coordinates="local"),
+        dict(decode_mode="diagonal_chunked", block_coordinates="reference", decode_coordinates="reference"),
+        dict(family="gaussian_frame_diagonal", decode_mode="diagonal_chunked",
+             block_coordinates="reference", decode_coordinates="reference"),
+        dict(block_mlp_mode="canonical_frame", decode_mode="linear"),
+        dict(gauge_tying="shared", decode_mode="linear"),
+    ):
+        cfg = _nongroup_cfg(frame_parameterization=mode, **extra)
+        torch.manual_seed(23)
+        model = VFEModel(cfg)
+        opt = build_optimizer(model, cfg)
+        tokens, targets = _sample_batch(cfg)
+
+        logits = model(tokens)
+        assert torch.isfinite(logits).all()
+
+        _, loss, ce = model(tokens, targets)
+        assert torch.isfinite(loss) and torch.isfinite(ce)
+        loss.backward()
+        assert model.prior_bank.phi_embed.grad is not None
+        assert model.prior_bank.phi_embed.grad.abs().max().item() > 0.0
+        opt.step()
+        opt.zero_grad(set_to_none=True)
+
+        diag = model.diagnostics(tokens)
+        assert torch.isfinite(torch.tensor(diag["vertex_cond_median"]))
+
+
+@pytest.mark.parametrize("mode", ["nongroup_affine_signed", "nongroup_lowrank_pair"])
+@pytest.mark.parametrize("decode_mode", ["linear", "diagonal_chunked"])
+@pytest.mark.parametrize("table_opt", ["adamw", "fisher"])
+def test_param_matched_nongroup_full_train_mini_loop(
+    mode: str,
+    decode_mode: str,
+    table_opt: str,
+) -> None:
+    """End-to-end ``train()`` mini-loop, pure-path flags, checkpoint reload, and F1-F4 interventions."""
+    from vfe3.frame_interventions import evaluate_frame_interventions
+
+    cfg = _nongroup_cfg(
+        frame_parameterization=mode,
+        decode_mode=decode_mode,
+        m_table_update_mode=table_opt,
+        m_phi_sparse_rows=(table_opt == "adamw" and decode_mode == "linear"),
+        diagnose_canonical_free_energy=(decode_mode == "diagonal_chunked" and table_opt == "adamw"),
+        max_steps=3,
+        warmup_steps=1,
+        log_interval=2,
+        eval_interval=3,
+        checkpoint_interval=0,
+    )
+    torch.manual_seed(61)
+    model = VFEModel(cfg)
+    tokens, targets = _sample_batch(cfg, seed=89)
+    train_loader = [(tokens, targets)] * 4
+    val_loader = [(tokens, targets)]
+
+    losses = train(
+        model,
+        train_loader,
+        cfg,
+        val_loader=val_loader,
+        generate_samples=False,
+    )
+    assert len(losses) == cfg.max_steps
+    assert all(torch.isfinite(torch.tensor(v)) for v in losses)
+
+    rows = torch.unique(tokens.reshape(-1))
+    frame = model.token_type_frames(rows)
+    eye = torch.eye(cfg.d_head).expand_as(frame.forward)
+    assert (frame.inverse @ frame.forward - eye).abs().max().item() > 1e-4
+
+    # Pure-path & gauge-covariant flags
+    rep = _pure_path_report(cfg, [])
+    assert rep["gauge_flags"]["group_frame_parameterization"] is False
+    assert rep["on_gauge_pure_path"] is False
+    assert rep["config_toggles"]["frame_parameterization"] == mode
+    assert "group_frame_parameterization" in gauge_covariance_failures(cfg)
+    assert fully_gauge_covariant_overrides({"frame_parameterization": mode})["frame_parameterization"] == "group_exp"
+
+    # Strict checkpoint reload
+    reloaded = VFEModel(cfg)
+    reloaded.load_state_dict(model.state_dict(), strict=True)
+    assert torch.equal(reloaded(tokens), model(tokens))
+
+    # F1-F4 role-wise interventions work cleanly on matched non-group models.
+    if decode_mode == "linear" and table_opt == "adamw":
+        res = evaluate_frame_interventions(model, val_loader)
+        assert {"full", "F1_embed", "F2_attention", "F3_mlp", "F4_decode", "all_frames_identity"} <= set(res["modes"])
+        assert torch.isfinite(torch.tensor(res["full_ce"]))
+
+
+def test_nongroup_lowrank_validation_rejects_head_dim_not_divisible_by_4() -> None:
+    """``nongroup_lowrank_pair`` fails closed when ``embed_dim // n_heads`` is not divisible by 4."""
+    with pytest.raises(ValueError, match="divisible by 4"):
+        _nongroup_cfg(
+            embed_dim=6,
+            n_heads=2,  # head_dim=3
+            frame_parameterization="nongroup_lowrank_pair",
+        )
+    # Serialization round-trip for both matched modes.
+    for mode in ("nongroup_affine_signed", "nongroup_lowrank_pair"):
+        cfg = _nongroup_cfg(frame_parameterization=mode)
+        payload = serialize_config(cfg)
+        assert payload["frame_parameterization"] == mode
+        assert config_from_serialized(json.loads(json.dumps(payload)), source="test") == cfg

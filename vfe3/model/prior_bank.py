@@ -795,9 +795,15 @@ class PriorBank(nn.Module):
         irrep_dims:             Optional[List[int]] = None,
     ) -> None:
         super().__init__()
-        if frame_parameterization not in ("group_exp", "nongroup_affine_pair"):
+        if frame_parameterization not in (
+            "group_exp",
+            "nongroup_affine_pair",
+            "nongroup_affine_signed",
+            "nongroup_lowrank_pair",
+        ):
             raise ValueError(
-                "frame_parameterization must be 'group_exp' or 'nongroup_affine_pair', "
+                "frame_parameterization must be 'group_exp', 'nongroup_affine_pair', "
+                "'nongroup_affine_signed', or 'nongroup_lowrank_pair', "
                 f"got {frame_parameterization!r}")
         self.frame_parameterization = frame_parameterization
         if prior_covariance_table not in PRIOR_COVARIANCE_TABLES:
@@ -904,6 +910,17 @@ class PriorBank(nn.Module):
         # Draw the historical phi initialization so every later RNG-owned table keeps the same seed
         # position.
         initial_phi = phi_scale * torch.randn(vocab_size, n_gen)
+        if self.frame_parameterization == "nongroup_lowrank_pair" and phi_scale > 0.0:
+            # L_a @ R_a^T sums r = head_dim // 4 products of i.i.d. N(0, s^2) entries, so its entrywise std is
+            # sqrt(r) * s^2. Setting s = sqrt(phi_scale) / r^(1/4) matches the entrywise perturbation scale
+            # phi_scale of group_exp / nongroup_affine_signed while avoiding a vanishing-gradient saddle at init.
+            head_dim = irrep_dims[0] if irrep_dims else 0
+            if head_dim < 4 or head_dim % 4 != 0:
+                raise ValueError(
+                    f"frame_parameterization='nongroup_lowrank_pair' requires head_dim divisible by 4, got {head_dim}")
+            rank = head_dim // 4
+            factor_std = (float(phi_scale) ** 0.5) / (float(rank) ** 0.25)
+            initial_phi = initial_phi * (factor_std / float(phi_scale))
         # One frame table serves both attention roles: the relational transport is
         # Omega_ij = U_i U_j^{-1} from this single table. There is no separate key frame.
         self.phi_embed = nn.Parameter(initial_phi)

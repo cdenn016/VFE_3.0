@@ -10,10 +10,11 @@ Suites
 ------
 * ``"posthoc_f1_f4"``        : Role-wise frame interventions (``F1_embed``..``F4_decode``)
                                + shared-protocol rescore on saved checkpoints.
-* ``"tier1_nongroup"``       : 3-seed ``paper_arms`` base protocol running the unconstrained
-                               non-group two-matrix frame control
-                               (``frame_parameterization="nongroup_affine_pair"``) plus the
-                               paired ``evaluated`` reference arm.
+* ``"tier1_nongroup"``       : 3-seed ``paper_arms`` base protocol running two exact
+                               parameter-matched (1:1 with ``evaluated``) non-group controls
+                               (``nongroup_affine_signed``, ``nongroup_lowrank_pair``), the
+                               unconstrained two-matrix control (``nongroup_affine_pair``),
+                               and the paired ``evaluated`` reference arm.
 * ``"tier1_covariant_rest"`` : 3-seed ``paper_arms`` ``REST``-tier covariant arms
                                (``block_family_reference`` strictly covariant stack,
                                ``block_family_cholesky`` frame-free twin,
@@ -700,33 +701,56 @@ def _build_tier1_nongroup(cfg_map: Mapping[str, Any], *, compute_counts: bool) -
             spec_eval.params = _compute_spec_params(spec_eval)
         specs.append(spec_eval)
 
-    # Non-group unconstrained two-matrix frame control (A_{x_i}, B_{x_i}), zero matrix_exp.
+    ref_slug = "evaluated" if cfg_map.get("include_evaluated_ref", True) else None
+
+    # Non-group frame controls (zero matrix_exp, zero linalg.inv, no B = A^{-1} closure).
     # Validated requirements: phi_frame_condition_max=None and phi_mstep_max_matrix_norm=None
-    # (Lie-algebra condition/norm projections do not apply to unconstrained affine pairs).
-    nongroup_overrides: Dict[str, Any] = {
-        "frame_parameterization": "nongroup_affine_pair",
-        "phi_frame_condition_max": None,
-        "phi_mstep_max_matrix_norm": None,
-    }
-    nongroup_cfg = pa.rebuild(base_cfg, nongroup_overrides, "tier1_nongroup: nongroup_affine_pair")
-    nongroup_cfg = _apply_checkpoint_cadence(nongroup_cfg, ckpt_every)
-    spec_ng = RunSpec(
-        suite="tier1_nongroup",
-        arm_slug="nongroup_affine_pair",
-        arm_label="Non-group unconstrained two-matrix frames (A_v, B_v)",
-        kind="vfe",
-        dataset="wikitext-103",
-        cfg=nongroup_cfg,
-        seeds=list(seeds),
-        reference_slug="evaluated" if cfg_map.get("include_evaluated_ref", True) else None,
-        notes=[
+    # (Lie-algebra condition/norm projections do not apply to non-group frames).
+    nongroup_arms: Sequence[Tuple[str, str, str, str]] = (
+        (
+            "nongroup_affine_signed",
+            "Non-group signed affine frames (I + dA, I - dA; param-matched)",
+            "nongroup_affine_signed",
+            "frame_parameterization='nongroup_affine_signed' (A_v = I + dA_v, B_v = I - dA_v, "
+            "no matrix_exp, BA = I - dA^2 != I; exact 1:1 parameter match with evaluated)",
+        ),
+        (
+            "nongroup_lowrank_pair",
+            "Non-group independent low-rank pair (I + L_a R_a^T, I + L_b R_b^T; param-matched)",
+            "nongroup_lowrank_pair",
+            "frame_parameterization='nongroup_lowrank_pair' (independent A_v = I + L_a R_a^T, "
+            "B_v = I + L_b R_b^T at rank d/4, zero shared params, no matrix_exp; exact 1:1 parameter match)",
+        ),
+        (
+            "nongroup_affine_pair",
+            "Non-group unconstrained two-matrix frames (A_v, B_v; +V*n_gen params)",
+            "nongroup_affine_pair",
             "frame_parameterization='nongroup_affine_pair' (independent A_v = I + dA_v, B_v = I + dB_v, "
-            "no matrix_exp; phi_frame_condition_max=None; adds +V*n_gen params via phi_inv_embed)"
-        ],
+            "no matrix_exp; phi_frame_condition_max=None; adds +V*n_gen params via phi_inv_embed)",
+        ),
     )
-    if compute_counts:
-        spec_ng.params = _compute_spec_params(spec_ng)
-    specs.append(spec_ng)
+    for arm_slug, arm_label, mode, note in nongroup_arms:
+        nongroup_overrides: Dict[str, Any] = {
+            "frame_parameterization": mode,
+            "phi_frame_condition_max": None,
+            "phi_mstep_max_matrix_norm": None,
+        }
+        nongroup_cfg = pa.rebuild(base_cfg, nongroup_overrides, f"tier1_nongroup: {arm_slug}")
+        nongroup_cfg = _apply_checkpoint_cadence(nongroup_cfg, ckpt_every)
+        spec_ng = RunSpec(
+            suite="tier1_nongroup",
+            arm_slug=arm_slug,
+            arm_label=arm_label,
+            kind="vfe",
+            dataset="wikitext-103",
+            cfg=nongroup_cfg,
+            seeds=list(seeds),
+            reference_slug=ref_slug,
+            notes=[note],
+        )
+        if compute_counts:
+            spec_ng.params = _compute_spec_params(spec_ng)
+        specs.append(spec_ng)
     return specs
 
 
