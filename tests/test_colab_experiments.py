@@ -221,9 +221,13 @@ def test_all_training_suites_build_and_validate_configs() -> None:
     for sp in t2_specs:
         assert (sp.cfg.embed_dim, sp.cfg.n_heads, sp.cfg.n_layers, sp.cfg.max_steps) == (192, 6, 8, 120000)
 
-    # 5. all
+    # 5. tier1_receiver_links
+    rl_specs = ce.build_suite_specs("tier1_receiver_links", compute_counts=False)
+    assert len(rl_specs) == 4
+
+    # 6. all
     all_specs = ce.build_suite_specs("all", compute_counts=False)
-    assert len(all_specs) == len(ng_specs) + len(rest_specs) + 8 + len(t2_specs)
+    assert len(all_specs) == len(ng_specs) + len(rest_specs) + 8 + len(rl_specs) + len(t2_specs)
 
 
 def test_dry_run_mode_validates_all_suites_without_training(tmp_path: Path) -> None:
@@ -238,7 +242,7 @@ def test_dry_run_mode_validates_all_suites_without_training(tmp_path: Path) -> N
     )
     assert result["dry_run"] is True
     assert result["suite"] == "all"
-    assert result["n_specs"] == 19
+    assert result["n_specs"] == 23
     assert not (tmp_path / "local").exists()
 
     ph_result = ce.run_suite(
@@ -252,6 +256,97 @@ def test_dry_run_mode_validates_all_suites_without_training(tmp_path: Path) -> N
     )
     assert ph_result["dry_run"] is True
     assert ph_result["suite"] == "posthoc_f1_f4"
+
+    h67_result = ce.run_suite(
+        {
+            **ce.CONFIG,
+            "suite": "posthoc_h6_h7",
+            "dry_run": True,
+            "local_work_dir": str(tmp_path / "local"),
+            "drive_sync_dir": str(tmp_path / "drive"),
+        }
+    )
+    assert h67_result == {"dry_run": True, "suite": "posthoc_h6_h7", "n_specs": 0}
+
+
+def test_receiver_links_suite_changes_one_setting_per_arm() -> None:
+    specs = ce.build_suite_specs("tier1_receiver_links", compute_counts=True)
+    by_slug = {s.arm_slug: s for s in specs}
+    assert list(by_slug) == ["evaluated", "minimal_agent", "edges_pure_gauge", "edges_lowrank"]
+    evaluated = by_slug["evaluated"]
+    assert evaluated.reference_slug is None
+    assert (evaluated.cfg.predictive_readout, evaluated.cfg.content_link_edges) == ("kernel", "off")
+    assert by_slug["minimal_agent"].cfg.predictive_readout == "minimal_agent"
+    assert by_slug["edges_pure_gauge"].cfg.content_link_edges == "pure_gauge"
+    assert by_slug["edges_lowrank"].cfg.content_link_edges == "lowrank"
+    for spec in specs:
+        assert spec.seeds == [(6, 3), (23, 23), (54, 54)]
+        assert spec.cfg.predictive_covariance == "passthrough"            # both receivers keep the covariance
+        assert spec.cfg.content_link_chart == "exponential"
+        assert (spec.cfg.embed_dim, spec.cfg.n_heads, spec.cfg.n_layers, spec.cfg.max_steps) == (128, 4, 6, 15000)
+        if spec.arm_slug != "evaluated":
+            assert spec.reference_slug == "evaluated"
+    # The derived receiver has no O and ties its key to the content: fewer context parameters, same tables.
+    assert (evaluated.params["context_processing"] - by_slug["minimal_agent"].params["context_processing"]
+            == 196_584)
+    assert by_slug["minimal_agent"].params["per_type_tables"] == evaluated.params["per_type_tables"]
+
+    only_h5 = ce.build_suite_specs("tier1_receiver_links", {**ce.CONFIG, "receiver_links_arms": ("minimal_agent",)},
+                                   compute_counts=False)
+    assert [s.arm_slug for s in only_h5] == ["evaluated", "minimal_agent"]
+    latent = ce.build_suite_specs("tier1_receiver_links",
+                                  {**ce.CONFIG, "receiver_links_arms": ("edges_lowrank_latent",)},
+                                  compute_counts=False)
+    assert latent[1].cfg.content_link_latent is True
+    with pytest.raises(ValueError, match="receiver_links_arms"):
+        ce.effective_config({**ce.CONFIG, "receiver_links_arms": ("edges_flat",)}, env={})
+
+
+def test_posthoc_h6_h7_suite_dispatch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import inspect
+
+    import vfe3.posthoc.head_routing as hr
+    from vfe3.posthoc.interventions import NotApplicable
+
+    signature = inspect.signature(hr.run_checkpoint_h6_h7)
+    for kw in ("split", "max_seq_len", "eval_stride", "device", "k_values", "max_windows", "out_path"):
+        assert kw in signature.parameters, f"run_checkpoint_h6_h7 missing parameter {kw!r}"
+
+    drive_root = tmp_path / "drive"
+    runs = []
+    for name in ("35.06_evaluated_s6_d3", "36.00_minimal_agent_s6_d3"):
+        run = _write_fake_run(drive_root / "tier1_receiver_links" / name.split("_")[1], name, seed=6, data_seed=3)
+        (run / "best_model.pt").write_bytes(b"fake-vfe")
+        runs.append(run)
+    calls: list[tuple] = []
+
+    def fake_h6_h7(run_dir, *, split="validation", max_seq_len=None, eval_stride=None, device="cpu",
+                   k_values=(), max_windows=None, out_path=None):
+        calls.append((Path(run_dir).name, split, max_seq_len, eval_stride, tuple(k_values), max_windows))
+        if "minimal_agent" in Path(run_dir).name:
+            raise NotApplicable("predictive_readout='minimal_agent'")
+        out = {"full": {"ce": 3.55}, "top_k": {"1": {"delta_ce": 0.4}}, "by_layer": {}}
+        Path(out_path).write_text(json.dumps(out), encoding="utf-8")
+        return out
+
+    monkeypatch.setattr(hr, "run_checkpoint_h6_h7", fake_h6_h7)
+    result = ce.run_suite(
+        {
+            **ce.CONFIG,
+            "suite": "posthoc_h6_h7",
+            "dry_run": False,
+            "require_clean_git": False,
+            "device": "cpu",
+            "local_work_dir": str(tmp_path / "local"),
+            "drive_sync_dir": str(drive_root),
+        }
+    )
+    assert [c[0] for c in calls] == [r.name for r in sorted(runs)]
+    assert calls[0][1:] == ("validation", 256, 64, (1, 2, 4, 8, 16, 32), 512)
+    reports = {r["run_name"]: r for r in result["reports"]}
+    assert reports["35.06_evaluated_s6_d3"]["top_k"]["1"]["delta_ce"] == 0.4
+    assert "minimal_agent" in reports["36.00_minimal_agent_s6_d3"]["not_applicable"]
+    assert (drive_root / "posthoc_h6_h7" / "35.06_evaluated_s6_d3_head_routing_validation.json").is_file()
 
 
 # ------------------------------------------------------------------------------------------------
