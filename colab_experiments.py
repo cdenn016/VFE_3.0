@@ -24,6 +24,13 @@ Suites
                                ``mean_distance``, ``tf_matched_total``,
                                ``tf_type_table_alibi_opt``) on ``wikitext-103-word-eos`` and
                                a second corpus (``wiki-en`` or ``wiki-ja``).
+* ``"posthoc_h6_h7"``        : Routing interventions on saved checkpoints for H6 (every row keeps
+                               its ``k`` largest weights) and H7 (one head silenced, or two heads
+                               exchanging their weights), :mod:`vfe3.posthoc.head_routing`.
+* ``"tier1_receiver_links"`` : 3-seed ``paper_arms`` base protocol for H5 (``minimal_agent``, the
+                               derived receiver) and H8 (``edges_pure_gauge`` and
+                               ``edges_lowrank`` edge-dependent links), each paired with the
+                               ``evaluated`` reference; ``receiver_links_arms`` selects the arms.
 * ``"tier2_2512_controls"``  : Matched controls on the ``25.12`` (K=192, 8L, 120k) run:
                                ``2512_decode_constant`` (``decode_covariance="constant"``),
                                ``2512_chart_affine`` (``content_link_chart="affine"``), and
@@ -97,15 +104,48 @@ CONFIG: Dict[str, Any] = {
     "posthoc_rescore_split": "test",     # Split for shared-protocol rescore ("test" | "validation")
     "posthoc_max_seq_len": 256,          # Shared context window for protocol rescore
     "posthoc_eval_stride": 64,           # Shared eval stride for protocol rescore
+    "posthoc_k_values": (1, 2, 4, 8, 16, 32),  # posthoc_h6_h7: the H6 truncations (rows keep their k largest weights)
+    "posthoc_max_windows": 512,          # posthoc_h6_h7: evenly spaced evaluation windows; None = the whole split
+    "receiver_links_arms": ("minimal_agent", "edges_pure_gauge", "edges_lowrank"),  # tier1_receiver_links arms
 }
 
 TRAINING_SUITES: Tuple[str, ...] = (
     "tier1_nongroup",
     "tier1_covariant_rest",
     "tier1_corpora",
+    "tier1_receiver_links",
     "tier2_2512_controls",
 )
-VALID_SUITES: Tuple[str, ...] = ("posthoc_f1_f4", *TRAINING_SUITES, "all")
+POSTHOC_SUITES: Tuple[str, ...] = ("posthoc_f1_f4", "posthoc_h6_h7")
+VALID_SUITES: Tuple[str, ...] = (*POSTHOC_SUITES, *TRAINING_SUITES, "all")
+
+# tier1_receiver_links: slug -> (label, overrides of the k128 base, note). The base already uses the exponential
+# chart, covariance passthrough and four equal heads, so each arm differs from ``evaluated`` in one setting.
+RECEIVER_LINK_ARMS: Dict[str, Tuple[str, Dict[str, Any], str]] = {
+    "minimal_agent": (
+        "H5: derived receiver (exact conditioning, key tied to content, no O)",
+        {"predictive_readout": "minimal_agent"},
+        "predictive_readout='minimal_agent' (mean_field, one CAVI sweep); both arms keep the incoming covariance "
+        "(predictive_covariance='passthrough'), so the arms differ in the receiver alone; 196,584 fewer "
+        "context-processing parameters than evaluated",
+    ),
+    "edges_pure_gauge": (
+        "H8: pure-gauge edge links (coboundary control)",
+        {"content_link_edges": "pure_gauge"},
+        "content_link_edges='pure_gauge' (G_ij = g_i e^L g_j^-1, rank content_link_edge_rank), amortized",
+    ),
+    "edges_lowrank": (
+        "H8: curved low-rank edge links",
+        {"content_link_edges": "lowrank"},
+        "content_link_edges='lowrank' (G_ij = g_i e^L exp(A_i B_j^T), rank content_link_edge_rank), amortized; "
+        "EXPENSIVE",
+    ),
+    "edges_lowrank_latent": (
+        "H8: curved low-rank edge links with per-context receiver factors",
+        {"content_link_edges": "lowrank", "content_link_latent": True},
+        "content_link_edges='lowrank' with content_link_latent=True (MAP receiver factors); EXPENSIVE",
+    ),
+}
 SECOND_CORPORA: Tuple[str, ...] = ("wiki-en", "wiki-ja")
 
 # Reference headline PPL of the 25.12 K=192 8L 120k baseline run (used for paired Delta CE in tier2).
@@ -574,6 +614,9 @@ def effective_config(
         raise ValueError(
             f"second_corpus must be one of {SECOND_CORPORA} or None, got {cfg['second_corpus']!r}"
         )
+    unknown_arms = [a for a in cfg.get("receiver_links_arms") or () if a not in RECEIVER_LINK_ARMS]
+    if unknown_arms:
+        raise ValueError(f"receiver_links_arms {unknown_arms} are not in {tuple(RECEIVER_LINK_ARMS)}")
     if len(cfg["seeds"]) != len(cfg["data_seeds"]):
         raise ValueError(
             f"seeds (len {len(cfg['seeds'])}) and data_seeds (len {len(cfg['data_seeds'])}) must match"
@@ -806,6 +849,53 @@ def _build_tier1_covariant_rest(cfg_map: Mapping[str, Any], *, compute_counts: b
     return specs
 
 
+def _build_tier1_receiver_links(cfg_map: Mapping[str, Any], *, compute_counts: bool) -> List[RunSpec]:
+    r"""Build the 3-seed H5 and H8 arms on the k128 base, each differing from ``evaluated`` in one setting."""
+    import paper_arms as pa
+
+    base_cfg = load_k128_base_cfg()
+    seeds = tier1_seed_pairs(cfg_map)
+    ckpt_every = cfg_map.get("checkpoint_interval")
+    arms = tuple(cfg_map.get("receiver_links_arms") or ())
+    if not arms:
+        raise ValueError("tier1_receiver_links: receiver_links_arms is empty")
+    specs: List[RunSpec] = []
+    ref_slug: Optional[str] = None
+    if cfg_map.get("include_evaluated_ref", True):
+        spec_eval = RunSpec(
+            suite="tier1_receiver_links",
+            arm_slug="evaluated",
+            arm_label="Evaluated: kernel readout, shared exponential link (reference)",
+            kind="vfe",
+            dataset="wikitext-103",
+            cfg=_apply_checkpoint_cadence(base_cfg, ckpt_every),
+            seeds=list(seeds),
+            notes=["paper_arms k128 base protocol (K=128, 4H, 6L, 15k steps, block_glk group_exp)"],
+        )
+        if compute_counts:
+            spec_eval.params = _compute_spec_params(spec_eval)
+        specs.append(spec_eval)
+        ref_slug = "evaluated"
+    for slug in arms:
+        label, overrides, note = RECEIVER_LINK_ARMS[slug]
+        arm_cfg = pa.rebuild(base_cfg, overrides, f"tier1_receiver_links: {slug}")
+        spec = RunSpec(
+            suite="tier1_receiver_links",
+            arm_slug=slug,
+            arm_label=label,
+            kind="vfe",
+            dataset="wikitext-103",
+            cfg=_apply_checkpoint_cadence(arm_cfg, ckpt_every),
+            seeds=list(seeds),
+            reference_slug=ref_slug,
+            notes=[note],
+        )
+        if compute_counts:
+            spec.params = _compute_spec_params(spec)
+        specs.append(spec)
+    return specs
+
+
 def _build_tier1_corpora(cfg_map: Mapping[str, Any], *, compute_counts: bool) -> List[RunSpec]:
     r"""Build the clean-git 3-seed core 4-arm suite on ``wikitext-103-word-eos`` and ``second_corpus``."""
     import paper_arms as pa
@@ -942,6 +1032,8 @@ def build_suite_specs(
         return _build_tier1_covariant_rest(cfg, compute_counts=compute_counts)
     if suite_name == "tier1_corpora":
         return _build_tier1_corpora(cfg, compute_counts=compute_counts)
+    if suite_name == "tier1_receiver_links":
+        return _build_tier1_receiver_links(cfg, compute_counts=compute_counts)
     if suite_name == "tier2_2512_controls":
         return _build_tier2_2512_controls(cfg, compute_counts=compute_counts)
     if suite_name == "all":
@@ -949,7 +1041,7 @@ def build_suite_specs(
         for sub in TRAINING_SUITES:
             all_specs.extend(build_suite_specs(sub, cfg, compute_counts=compute_counts))
         return all_specs
-    if suite_name == "posthoc_f1_f4":
+    if suite_name in POSTHOC_SUITES:
         return []
     raise ValueError(f"Unknown suite {suite_name!r}; expected one of {VALID_SUITES}")
 
@@ -1726,6 +1818,64 @@ def run_posthoc_f1_f4_suite(
     return payload
 
 
+def run_posthoc_h6_h7_suite(
+    cfg: Mapping[str, Any],
+    *,
+    local_work_dir: Path,
+    drive_sync_dir: Optional[Path],
+    manifest: Dict[str, Any],
+    logger: logging.Logger,
+) -> Dict[str, Any]:
+    r"""Run the H6 truncations and H7 head ablations and exchanges (:mod:`vfe3.posthoc.head_routing`)."""
+    from vfe3.posthoc.head_routing import run_checkpoint_h6_h7
+    from vfe3.posthoc.interventions import NotApplicable
+
+    search_roots = [p for p in (drive_sync_dir, local_work_dir) if p is not None]
+    checkpoints = discover_posthoc_checkpoints(cfg, search_roots)
+    if not checkpoints:
+        logger.warning("posthoc_h6_h7: no checkpoints configured or discovered under %s",
+                       [str(p) for p in search_roots])
+        return {"reports": []}
+
+    device = cfg.get("device") or ("cuda" if _cuda_available() else "cpu")
+    split = str(cfg.get("posthoc_split", "validation"))
+    max_windows = cfg.get("posthoc_max_windows")
+    posthoc_dir = local_work_dir / "posthoc_h6_h7"
+    posthoc_dir.mkdir(parents=True, exist_ok=True)
+
+    reports: List[Dict[str, Any]] = []
+    for run_dir in checkpoints:
+        out_json = posthoc_dir / f"{run_dir.name}_head_routing_{split}.json"
+        logger.info("Running H6/H7 routing edits on %s (split=%s)...", run_dir, split)
+        try:
+            result = run_checkpoint_h6_h7(
+                run_dir,
+                split=split,
+                max_seq_len=int(cfg.get("posthoc_max_seq_len", 256)),
+                eval_stride=int(cfg.get("posthoc_eval_stride", 64)),
+                device=device,
+                k_values=tuple(int(k) for k in cfg.get("posthoc_k_values") or (1, 2, 4, 8, 16, 32)),
+                max_windows=None if max_windows is None else int(max_windows),
+                out_path=out_json,
+            )
+        except NotApplicable as exc:
+            # A minimal-agent or edge-link checkpoint has no kernel weights to edit; recorded, not run.
+            logger.info("SKIP %s: %s", run_dir, exc)
+            reports.append({"run_dir": str(run_dir), "run_name": run_dir.name, "split": split,
+                            "not_applicable": str(exc)})
+            continue
+        reports.append({"run_dir": str(run_dir), "run_name": run_dir.name, "split": split,
+                        "out_path": str(out_json), "full": result["full"], "top_k": result["top_k"],
+                        "by_layer": result["by_layer"]})
+        if drive_sync_dir is not None and out_json.is_file():
+            sync_file_to_drive(out_json, Path(drive_sync_dir) / "posthoc_h6_h7" / out_json.name)
+
+    payload = {"reports": reports}
+    manifest["posthoc_h6_h7"] = payload
+    update_manifest_and_summary(local_work_dir, drive_sync_dir, manifest)
+    return payload
+
+
 # ================================================================================================
 # EXECUTION DRIVER
 # ================================================================================================
@@ -1782,12 +1932,12 @@ def run_suite(
     print(plan_text, flush=True)
 
     if cfg["dry_run"]:
-        if suite_name == "posthoc_f1_f4":
+        if suite_name in POSTHOC_SUITES:
             ckpts = discover_posthoc_checkpoints(cfg, search_roots)
-            print(f"DRY_RUN posthoc_f1_f4 checkpoints ({len(ckpts)}): {[str(c) for c in ckpts]}", flush=True)
+            print(f"DRY_RUN {suite_name} checkpoints ({len(ckpts)}): {[str(c) for c in ckpts]}", flush=True)
         return {"dry_run": True, "suite": suite_name, "n_specs": len(specs)}
 
-    if cfg["require_clean_git"] and suite_name != "posthoc_f1_f4":
+    if cfg["require_clean_git"] and suite_name not in POSTHOC_SUITES:
         require_clean_git_tree(ROOT)
 
     manifest = load_existing_manifest(local_work_dir, drive_sync_dir)
@@ -1795,6 +1945,14 @@ def run_suite(
 
     if suite_name == "posthoc_f1_f4":
         return run_posthoc_f1_f4_suite(
+            cfg,
+            local_work_dir=local_work_dir,
+            drive_sync_dir=drive_sync_dir,
+            manifest=manifest,
+            logger=logger,
+        )
+    if suite_name == "posthoc_h6_h7":
+        return run_posthoc_h6_h7_suite(
             cfg,
             local_work_dir=local_work_dir,
             drive_sync_dir=drive_sync_dir,
