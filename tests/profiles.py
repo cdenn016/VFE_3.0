@@ -87,6 +87,7 @@ _CONFIG_VALUES: dict[str, Any] = {
     'content_link_exp_precision': 'fp64',
     'content_link_edges': 'off',
     'content_link_edge_rank': 4,
+    'content_link_edge_max_norm': None,
     'content_link_latent': False,
     'content_link_latent_steps': 1,
     'content_link_latent_sigma': 0.1,

@@ -279,6 +279,10 @@ def test_receiver_links_suite_changes_one_setting_per_arm() -> None:
     assert by_slug["minimal_agent"].cfg.predictive_readout == "minimal_agent"
     assert by_slug["edges_pure_gauge"].cfg.content_link_edges == "pure_gauge"
     assert by_slug["edges_lowrank"].cfg.content_link_edges == "lowrank"
+    # The curved arm caps its edge exponent (it overflowed float32 uncapped); the pure-gauge control does not.
+    assert by_slug["edges_lowrank"].cfg.content_link_edge_max_norm == 30.0
+    assert by_slug["edges_pure_gauge"].cfg.content_link_edge_max_norm is None
+    assert evaluated.cfg.content_link_edge_max_norm is None
     for spec in specs:
         assert spec.seeds == [(6, 3), (23, 23), (54, 54)]
         assert spec.cfg.predictive_covariance == "passthrough"            # both receivers keep the covariance

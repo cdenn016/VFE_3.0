@@ -769,6 +769,12 @@ class VFE3Config:
     #               (the triangle holonomy G_ij G_jk G_ki = g_i e^{3L} g_i^-1 conjugates the shared link)
     content_link_edges:               str             = "off"
     content_link_edge_rank:           int             = 4            # edges on only: factor rank r, 1 <= r <= embed_dim
+    # edges on only: None | rho > 0. Caps the edge-link exponent, otherwise unbounded: lowrank E_ij = exp(c_ij A_i B_j^T)
+    # with c_ij = min(1, rho/||B_j^T A_i||_F), pure_gauge B_j -> c_j B_j with c_j = min(1, rho/||B_j^T A||_F); every
+    # link stays an exact group element with ||E|| <= e^rho, and edges below rho are unchanged bit for bit. None = the
+    # uncapped links. At K=128 the uncapped lowrank exponent reached 54 and overflowed float32 (2026-12-20); 30 keeps
+    # an edge message squared inside float32. Not with content_link_latent.
+    content_link_edge_max_norm:       Optional[float] = None
 
     # content_link_edges="lowrank" only: the receiver factor A_i becomes a per-context MAP estimate with
     # prior N(a(xi_i), sigma_L^2 I), found by damped fixed-point steps. Stable while sigma_L^2 times the
@@ -2249,9 +2255,18 @@ class VFE3Config:
             if len(set(self.head_dims)) > 1:
                 edge_problems.append(f"head sizes {self.head_dims} (requires equal heads; a mixed so_n irrep "
                                      "tower is not supported)")
+            if self.content_link_edge_max_norm is not None and self.content_link_latent:
+                edge_problems.append("content_link_edge_max_norm with content_link_latent (the latent energies form "
+                                     "the uncapped links)")
             if edge_problems:
                 raise ValueError(f"content_link_edges={self.content_link_edges!r} is unsupported here: "
                                  + "; ".join(edge_problems))
+        if self.content_link_edge_max_norm is not None:
+            from vfe3.model.edge_links import validate_max_norm
+            validate_max_norm(self.content_link_edge_max_norm)
+            if self.content_link_edges == "off":
+                raise ValueError("content_link_edge_max_norm caps the edge-link exponent; it requires "
+                                 "content_link_edges 'lowrank' or 'pure_gauge'")
         # Latent receiver factors and their loop prior (plan Section 3.4); the same checks as RelationalOperators.
         from vfe3.model.relational_operators import _validate_latent_links
         _validate_latent_links(self.content_link_edges, self.content_link_latent, self.content_link_latent_steps,
