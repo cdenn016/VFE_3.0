@@ -229,6 +229,7 @@ INTRODUCED_AFTER_CAA0114: Mapping[str, Any] = {
     'relational_type_moments':               False,           # per-type comparison moments (2026-10-31)
     'relational_shared_canonical_mean':      False,           # shared xi for router and content (2026-10-31)
     'frame_inverse_adjoint_precision':       'fp64',          # fp32 frame-inverse adjoint (2026-10-31)
+    'content_link_edge_max_norm':            None,            # edge-link exponent cap (2026-12-20)
 }
 
 FIELD_INTRODUCTION_VALUES: Mapping[str, Any] = {**SNAPSHOT_CAA0114, **INTRODUCED_AFTER_CAA0114}

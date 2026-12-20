@@ -139,6 +139,8 @@ def _relational_artifact_fields(cfg: VFE3Config) -> Dict[str, object]:
         r = cfg.content_link_edge_rank
         layer_counts["content"] += K * r * K + (K * r * K if edges == "lowrank" else K * r)
         edge_fields = {"content_link_edges": edges, "content_link_edge_rank": r}
+        if getattr(cfg, "content_link_edge_max_norm", None) is not None:
+            edge_fields["content_link_edge_max_norm"] = cfg.content_link_edge_max_norm
         if getattr(cfg, "content_link_latent", False):
             # Latent receiver factors (MAP inference per context): no parameters, only the inference settings.
             edge_fields.update({name: getattr(cfg, name) for name in (

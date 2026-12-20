@@ -135,15 +135,17 @@ RECEIVER_LINK_ARMS: Dict[str, Tuple[str, Dict[str, Any], str]] = {
         "content_link_edges='pure_gauge' (G_ij = g_i e^L g_j^-1, rank content_link_edge_rank), amortized",
     ),
     "edges_lowrank": (
-        "H8: curved low-rank edge links",
-        {"content_link_edges": "lowrank"},
-        "content_link_edges='lowrank' (G_ij = g_i e^L exp(A_i B_j^T), rank content_link_edge_rank), amortized; "
-        "EXPENSIVE",
+        "H8: curved low-rank edge links, exponent capped at 30",
+        {"content_link_edges": "lowrank", "content_link_edge_max_norm": 30.0},
+        "content_link_edges='lowrank' (G_ij = g_i e^L exp(c_ij A_i B_j^T), rank content_link_edge_rank), amortized, "
+        "content_link_edge_max_norm=30 (uncapped, seed 6 overflowed float32 at steps 392 and 864 of two attempts "
+        "with ||B_j^T A_i|| = 54 in layer 0); EXPENSIVE",
     ),
     "edges_lowrank_latent": (
-        "H8: curved low-rank edge links with per-context receiver factors",
+        "H8: curved low-rank edge links with per-context receiver factors (uncapped)",
         {"content_link_edges": "lowrank", "content_link_latent": True},
-        "content_link_edges='lowrank' with content_link_latent=True (MAP receiver factors); EXPENSIVE",
+        "content_link_edges='lowrank' with content_link_latent=True (MAP receiver factors); the exponent cap is not "
+        "implemented with latent receivers, so this arm is uncapped and may overflow as edges_lowrank did; EXPENSIVE",
     ),
 }
 SECOND_CORPORA: Tuple[str, ...] = ("wiki-en", "wiki-ja")

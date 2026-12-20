@@ -23,6 +23,17 @@ The factor maps read the RMS-normalized reference mean :math:`\hat\xi_i = \xi_i/
 which the passive action :math:`\mu\to g\mu`, :math:`U\to gU` leaves fixed, so :math:`G_{ij}` is reference data.
 With :math:`B = 0` both modes are the exponential chart exactly.
 
+Exponent cap (``content_link_edge_max_norm`` = :math:`\rho`, off by default). Nothing else bounds the curvature
+exponent, and the link grows as :math:`e^{\lVert B_j^\top A_i\rVert}`; at K=128 trained factors of Frobenius norm
+about 4 reach :math:`\lVert B_j^\top A_i\rVert = 54`, a message of :math:`10^{21}` that overflows the next layer's
+float32 normalization. With the cap, ``"lowrank"`` scales each edge's exponent by
+:math:`c_{ij} = \min(1, \rho/\lVert B_j^\top A_i\rVert_F)`, so :math:`E_{ij} = \exp(c_{ij}A_iB_j^\top)` and
+:math:`\Phi_{ij} = c_{ij}\varphi_1(c_{ij}B_j^\top A_i)`; ``"pure_gauge"`` scales each sender factor,
+:math:`B_j \to c_jB_j` with :math:`c_j = \min(1, \rho/\lVert B_j^\top A\rVert_F)`, which keeps
+:math:`G_{ij} = g_iFg_j^{-1}`. Either way every link is still an exact group element and reference data, with
+:math:`\lVert c\,AB^\top\rVert_2 \le \rho` and so :math:`\lVert E\rVert_2 \le e^{\rho}`; edges below the radius are
+unchanged bit for bit.
+
 Pure functions with shape comments; :class:`vfe3.model.relational_operators.RelationalOperators` owns the
 parameters (``edge_receiver_map`` / ``edge_site_basis`` and ``edge_sender_map``) and calls these.
 
@@ -82,6 +93,7 @@ class EdgeContext(NamedTuple):
     g_phi:   Optional[torch.Tensor]    # (..., N, r, r) phi_1(B_i^T A) of g_i (pure_gauge), else None
     mask:    torch.Tensor              # (..., N, N) bool, routed in some head
     causal:  bool = False              # beta_ij = 0 exactly for j > i (the routing prior is strictly causal)
+    max_norm: Optional[float] = None   # exponent cap rho (content_link_edge_max_norm), or None
 
 
 def cast_context(ctx: EdgeContext, dtype: torch.dtype) -> EdgeContext:
@@ -128,12 +140,38 @@ def edge_factors(
     return A, B
 
 
+def validate_max_norm(max_norm: Optional[float]) -> Optional[float]:
+    r"""``max_norm`` as a float, or None; refuses anything but a finite positive real (bools included)."""
+    if max_norm is None:
+        return None
+    if isinstance(max_norm, bool) or not isinstance(max_norm, (int, float)) or not math.isfinite(float(max_norm)) \
+            or float(max_norm) <= 0.0:
+        raise ValueError(f"content_link_edge_max_norm must be None or a finite positive real, got {max_norm!r}")
+    return float(max_norm)
+
+
+def exponent_scale(arg: torch.Tensor, max_norm: float) -> torch.Tensor:   # (..., r, r) -> (...)
+    r""":math:`c = \min(1, \rho/\lVert X\rVert_F)` per exponent :math:`X`; exactly 1 where :math:`\lVert X\rVert_F \le \rho`."""
+    norm = arg.flatten(-2).norm(dim=-1)                                                  # (...)
+    return torch.where(norm > max_norm, max_norm / norm.clamp_min(max_norm), torch.ones_like(norm))
+
+
+def _capped_phi1(arg: torch.Tensor, max_norm: Optional[float]) -> torch.Tensor:    # (..., r, r)
+    r""":math:`c\,\varphi_1(cX)` with the cap's scale, so that :math:`I + Ac\varphi_1(cB^\top A)B^\top = e^{cAB^\top}`;
+    :math:`\varphi_1(X)` itself without a cap."""
+    if max_norm is None:
+        return phi1(arg)
+    c = exponent_scale(arg, max_norm)[..., None, None]                                   # (..., 1, 1)
+    return c * phi1(c * arg)
+
+
 def edge_coefficients(
     A:    torch.Tensor,                # (..., N, K, r) or (K, r)
     B:    torch.Tensor,                # (..., N, K, r)
     beta: torch.Tensor,                # (..., H, N, N) routing weights
     mode: str,
     causal: bool = False,              # beta_ij = 0 exactly for j > i (a strictly causal routing prior)
+    max_norm: Optional[float] = None,  # lowrank exponent cap rho (pure gauge caps its factors in build_edge_context)
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor]:
     r"""The coefficients :math:`\Phi`, the outer :math:`\varphi_1(B_i^\top A)` (pure gauge) and the routed mask.
 
@@ -147,18 +185,22 @@ def edge_coefficients(
     :math:`\Phi_j = -\varphi_1(-B_j^\top A)` depends on the sender only (N matrix functions, no per-edge one) and is
     returned per sender, ``(..., N, r, r)``; the edge coefficient is :math:`\Phi_j` on routed pairs and 0 elsewhere,
     which the consumers apply through the mask (audit 2026-10-20 item 51). :math:`g_i` uses
-    :math:`\varphi_1(B_i^\top A)`.
+    :math:`\varphi_1(B_i^\top A)`. With ``max_norm`` the lowrank coefficient is :math:`c_{ij}\varphi_1(c_{ij}B_j^\top A_i)`
+    (:func:`exponent_scale`); the pure-gauge cap is applied to the sender factors before this call.
     """
+    if max_norm is not None and mode != "lowrank":
+        raise ValueError("edge_coefficients: the pure-gauge cap scales the sender factors (build_edge_context), "
+                         "not the coefficients")
     mask = (beta != 0).any(dim=-3)                                                       # (..., N, N)
     if mode == "lowrank":
         arg = torch.einsum("...jka,...ikb->...ijab", B, A)                              # (..., N, N, r, r) B_j^T A_i
         arg = torch.where(mask[..., None, None], arg, torch.zeros_like(arg))
         if not causal:
-            return phi1(arg), None, mask
+            return _capped_phi1(arg, max_norm), None, mask
         N, r = arg.shape[-3], arg.shape[-1]
         rows, cols = torch.tril_indices(N, N, device=arg.device)                        # (P,) pairs j <= i
         Phi = torch.eye(r, dtype=arg.dtype, device=arg.device).expand(arg.shape).clone()   # phi_1(0) = I
-        Phi[..., rows, cols, :, :] = phi1(arg[..., rows, cols, :, :])                   # (..., P, r, r)
+        Phi[..., rows, cols, :, :] = _capped_phi1(arg[..., rows, cols, :, :], max_norm)  # (..., P, r, r)
         return Phi, None, mask
     BA = torch.einsum("...jka,kb->...jab", B, A)                                         # (..., N, r, r) B_j^T A
     sender = -phi1(-BA)                                                                  # (..., N, r, r) Phi_j
@@ -214,19 +256,28 @@ def build_edge_context(
     receiver_param: torch.Tensor,      # (K r, K) W_A or (K, r) A
     *,
     causal:         bool = False,      # beta_ij = 0 exactly for j > i (edge_coefficients)
+    max_norm:       Optional[float] = None,   # exponent cap rho (content_link_edge_max_norm)
 ) -> EdgeContext:
     r"""Factors, :math:`\tilde B_j = T^{-\top}B_j`, :math:`p_j^h = (\tilde B_j)_h^\top T_h\xi_j` and :math:`\Phi_{ij}`.
 
     :math:`p_j^h` is formed from the UNshifted values :math:`v_j^h = T_h\xi_j`: the covariance's common
     shift by token 0 leaves the spread invariant, but not the edge coefficients :math:`\Phi_{ij}p_j^h`.
+    With ``max_norm`` = :math:`\rho` the lowrank coefficients carry the per-edge scale :math:`c_{ij}` and the pure-gauge
+    sender factors are scaled, :math:`B_j \to c_jB_j`, before anything is formed from them.
     """
+    max_norm = validate_max_norm(max_norm)
     H, K = beta.shape[-3], xi.shape[-1]
     A, B = edge_factors(rms_normalize(xi), mode, sender_map, receiver_param)
+    if max_norm is not None and mode == "pure_gauge":
+        c = exponent_scale(torch.einsum("...jka,kb->...jab", B, A), max_norm)             # (..., N) c_j
+        B = c[..., None, None] * B
     B_ref = R.transpose(-1, -2) @ B                                                      # (..., N, K, r)
     values = torch.einsum("hsk,...nk->...nhs", T.reshape(H, K // H, K), xi)              # (..., N, H, d) v_j^h
     p = torch.einsum("...nhsa,...nhs->...nha", _head_rows(B_ref, H), values)             # (..., N, H, r)
-    Phi, g_phi, mask = edge_coefficients(A, B, beta, mode, causal)
-    return EdgeContext(mode, T, R, receive, F, A, B, B_ref, p, Phi, g_phi, mask, causal)
+    # The uncapped call is the one every earlier caller and test oracle sees; the cap goes by keyword only.
+    capped = {"max_norm": max_norm} if (max_norm is not None and mode == "lowrank") else {}
+    Phi, g_phi, mask = edge_coefficients(A, B, beta, mode, causal, **capped)
+    return EdgeContext(mode, T, R, receive, F, A, B, B_ref, p, Phi, g_phi, mask, causal, max_norm)
 
 
 def outer_gauge_vector(ctx: EdgeContext, x: torch.Tensor) -> torch.Tensor:   # (..., N, K) -> (..., N, K)
@@ -513,7 +564,7 @@ def edge_link_matrices(ctx: EdgeContext) -> torch.Tensor:             # (..., N,
     K = ctx.F.shape[-1]
     eye = torch.eye(K, dtype=ctx.F.dtype, device=ctx.F.device)
     if ctx.mode == "lowrank":
-        Phi = phi1(torch.einsum("...jka,...ikb->...ijab", ctx.B, ctx.A))                # (..., N, N, r, r)
+        Phi = _capped_phi1(torch.einsum("...jka,...ikb->...ijab", ctx.B, ctx.A), ctx.max_norm)   # (..., N, N, r, r)
         E = eye + ctx.A.unsqueeze(-3) @ Phi @ ctx.B.unsqueeze(-4).transpose(-1, -2)
         return ctx.F @ E
     sender = -phi1(-torch.einsum("...jka,kb->...jab", ctx.B, ctx.A))                    # (..., N, r, r)
@@ -639,7 +690,8 @@ def with_receiver_factors(
 ) -> EdgeContext:
     r"""The context with receiver factors ``A`` and :math:`\Phi_{ij} = \varphi_1(B_j^\top A_i)` recomputed (masked;
     on the pairs :math:`j \le i` only under ``ctx.causal``)."""
-    Phi, _, _ = edge_coefficients(A, ctx.B, beta, "lowrank", ctx.causal)
+    capped = {} if ctx.max_norm is None else {"max_norm": ctx.max_norm}
+    Phi, _, _ = edge_coefficients(A, ctx.B, beta, "lowrank", ctx.causal, **capped)
     return ctx._replace(A=A, Phi=Phi)
 
 

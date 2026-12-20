@@ -424,6 +424,7 @@ class VFEModel(nn.Module):
                                 content_link_chart=cfg.content_link_chart,
                                 content_link_edges=cfg.content_link_edges,
                                 content_link_edge_rank=cfg.content_link_edge_rank,
+                                content_link_edge_max_norm=cfg.content_link_edge_max_norm,
                                 content_link_latent=cfg.content_link_latent,
                                 content_link_latent_steps=cfg.content_link_latent_steps,
                                 content_link_latent_sigma=cfg.content_link_latent_sigma,

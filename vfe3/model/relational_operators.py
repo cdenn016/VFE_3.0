@@ -856,6 +856,7 @@ class RelationalOperators(nn.Module):
         predictive_covariance_symmetric_pairs: bool = False,
         content_link_edges:    str   = "off",
         content_link_edge_rank: int  = 4,
+        content_link_edge_max_norm: Optional[float] = None,
         content_link_latent:   bool  = False,
         content_link_latent_steps: int = 1,
         content_link_latent_sigma: float = 0.1,
@@ -1020,6 +1021,15 @@ class RelationalOperators(nn.Module):
                                  f"head sizes {self.irrep_dims} (a mixed so_n irrep tower)")
         self.content_link_edges = content_link_edges
         self.content_link_edge_rank = content_link_edge_rank
+        # Exponent cap of the edge links (vfe3.model.edge_links module docstring); a plain attribute, not state.
+        if content_link_edge_max_norm is not None:
+            if content_link_edges == "off":
+                raise ValueError("content_link_edge_max_norm caps the edge-link exponent; it requires "
+                                 "content_link_edges 'lowrank' or 'pure_gauge'")
+            if content_link_latent:
+                raise ValueError("content_link_edge_max_norm is not implemented with content_link_latent (the latent "
+                                 "energies form the uncapped links)")
+        self.content_link_edge_max_norm = edge_links.validate_max_norm(content_link_edge_max_norm)
         for name, value in (("predictive_covariance_spread_squares", predictive_covariance_spread_squares),
                             ("predictive_covariance_symmetric_pairs", predictive_covariance_symmetric_pairs)):
             if not isinstance(value, bool):
@@ -1374,7 +1384,8 @@ class RelationalOperators(nn.Module):
             b = beta.to(dtype)
             ctx = edge_links.build_edge_context(
                 xi, b, T64.to(dtype), R64.to(dtype), O64.to(dtype), F64.to(dtype),
-                self.content_link_edges, self.edge_sender_map.to(dtype), receiver.to(dtype), causal=causal)
+                self.content_link_edges, self.edge_sender_map.to(dtype), receiver.to(dtype), causal=causal,
+                max_norm=getattr(self, "content_link_edge_max_norm", None))
             if not self.content_link_latent:
                 return ctx
             previous = link_state.get("previous") if loops else None
