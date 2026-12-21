@@ -1,11 +1,14 @@
 r"""The opt-in edge-exponent cap ``content_link_edge_max_norm`` (2026-12-20).
 
 With radius :math:`\rho` the curved link of edge :math:`j \to i` is :math:`E_{ij} = \exp(c_{ij}A_iB_j^\top)` with
-:math:`c_{ij} = \min(1, \rho/\lVert B_j^\top A_i\rVert_F)`, and the pure-gauge factor of token :math:`j` is
-:math:`g_j = \exp(c_jAB_j^\top)` with :math:`c_j = \min(1, \rho/\lVert B_j^\top A\rVert_F)`. The checks compare the
-rank-r forms the code uses with float64 ``matrix_exp`` of the scaled exponent, confirm that an inactive cap changes
-nothing bit for bit, and reproduce the K=128 crash mechanism on a tiny model: an inflated sender map overflows the
-float32 forward without the cap and stays finite with it.
+:math:`c_{ij} = \min(1, \rho/n_{ij})`, :math:`n_{ij} = \max(\lVert A_iB_j^\top\rVert_F, \lVert B_j^\top A_i\rVert_F)`,
+and the pure-gauge factor of token :math:`j` is :math:`g_j = \exp(c_jAB_j^\top)` with the same norm of
+:math:`AB_j^\top`. The checks compare the rank-r forms the code uses with float64 ``matrix_exp`` of the scaled
+exponent, with the scale computed from dense K x K products; confirm :math:`\lVert E\rVert_2 \le e^\rho` on factors
+whose :math:`B^\top A` vanishes while :math:`AB^\top` does not (the case a cap on :math:`\lVert B^\top A\rVert`
+alone misses); confirm that an inactive cap changes nothing bit for bit and that the backward pass stays finite at the
+zero-initialized sender map; and reproduce the K=128 crash mechanism on a tiny model: an inflated sender map overflows
+the float32 forward without the cap and stays finite with it.
 """
 
 from __future__ import annotations
@@ -40,9 +43,20 @@ def _factors(Bt: int, n: int, K: int, r: int, scale: float, seed: int = 0):
     return A, B, beta
 
 
-def _cap(arg: torch.Tensor, rho: float) -> torch.Tensor:                 # (..., r, r) -> (...)
-    norm = arg.flatten(-2).norm(dim=-1)
-    return torch.where(norm > rho, rho / norm, torch.ones_like(norm))
+def _scale(A: torch.Tensor, B: torch.Tensor, rho: float) -> float:      # one (K, r) pair -> c
+    r""":math:`\min(1, \rho/\max(\lVert AB^\top\rVert_F, \lVert B^\top A\rVert_F))` from the dense products."""
+    n = max(float(torch.linalg.matrix_norm(A @ B.T)), float(torch.linalg.matrix_norm(B.T @ A)))
+    return min(1.0, rho / n) if n > 0 else 1.0
+
+
+def _cap(A: torch.Tensor, B: torch.Tensor, rho: float) -> torch.Tensor:  # (Bt, N, K, r) x 2 -> (Bt, N, N) c_ij
+    Bt, n = A.shape[:2]
+    return torch.tensor([[[_scale(A[b, i], B[b, j], rho) for j in range(n)] for i in range(n)] for b in range(Bt)],
+                        dtype=torch.float64)
+
+
+def _spec(M: torch.Tensor) -> float:
+    return float(torch.linalg.matrix_norm(M, ord=2))
 
 
 # ----------------------------------------------------------------------------------------------
@@ -51,21 +65,48 @@ def _cap(arg: torch.Tensor, rho: float) -> torch.Tensor:                 # (...,
 
 @pytest.mark.parametrize("causal", [False, True])
 def test_lowrank_links_are_the_exponential_of_the_scaled_exponent(causal: bool) -> None:
-    rho = 10.0
+    rho = 20.0
     A, B, beta = _factors(2, 5, 6, 2, scale=3.0)
     Phi, _, mask = el.edge_coefficients(A, B, beta, "lowrank", causal, max_norm=rho)
-    arg = torch.einsum("...jka,...ikb->...ijab", B, A)                   # (Bt, N, N, r, r) B_j^T A_i
-    c = _cap(arg, rho)
-    assert bool((c < 1).any()) and bool((c == 1).any())                  # the cap binds on some edges only
+    c = _cap(A, B, rho)                                                  # (Bt, N, N)
+    routed = c[mask]
+    assert bool((routed < 1).any()) and bool((routed == 1).any())        # the cap binds on some edges only
     eye = torch.eye(6, dtype=torch.float64)
     for b in range(2):
         for i in range(5):
             for j in range(i + 1):                                       # routed (causal) pairs
                 E = eye + A[b, i] @ Phi[b, i, j] @ B[b, j].T
-                exact = torch.linalg.matrix_exp(c[b, i, j] * (A[b, i] @ B[b, j].T))
-                assert torch.allclose(E, exact, rtol=1e-10, atol=1e-10)
-    scaled = (c[..., None, None] * arg).flatten(-2).norm(dim=-1)
-    assert float(scaled[mask].max()) <= rho * (1 + 1e-12)
+                X = c[b, i, j] * (A[b, i] @ B[b, j].T)
+                assert torch.allclose(E, torch.linalg.matrix_exp(X), rtol=1e-10, atol=1e-10)
+                assert float(torch.linalg.matrix_norm(X)) <= rho * (1 + 1e-12)
+                assert _spec(E) <= math.exp(rho) * (1 + 1e-10)
+
+
+def test_the_cap_bounds_the_link_norm_and_not_only_its_spectrum() -> None:
+    r"""Factors with :math:`B^\top A = 0` and :math:`\lVert AB^\top\rVert = s^2`: a cap on :math:`\lVert B^\top A\rVert`
+    leaves :math:`E = I + s^2uv^\top` unscaled; the cap on both norms gives :math:`\lVert E\rVert_2 \le e^\rho`. With
+    :math:`AB^\top = 0` and a large nilpotent :math:`B^\top A` the link is the identity and stays so under the cap,
+    with a bounded coefficient."""
+    rho, K, s = 2.0, 6, 8.0
+    u = torch.zeros(K, dtype=torch.float64); u[0] = 1.0
+    v = torch.zeros(K, dtype=torch.float64); v[1] = 1.0
+    beta = torch.ones(1, 1, 1, 1, dtype=torch.float64)
+    A = (s * u).reshape(1, 1, K, 1)                                      # (Bt, N, K, r = 1)
+    B = (s * v).reshape(1, 1, K, 1)
+    eye = torch.eye(K, dtype=torch.float64)
+    plain, _, _ = el.edge_coefficients(A, B, beta, "lowrank")
+    assert _spec(eye + A[0, 0] @ plain[0, 0, 0] @ B[0, 0].T) > 60.0      # s^2 = 64 > e^2 without the cap
+    Phi, _, _ = el.edge_coefficients(A, B, beta, "lowrank", max_norm=rho)
+    E = eye + A[0, 0] @ Phi[0, 0, 0] @ B[0, 0].T
+    assert torch.allclose(E, torch.linalg.matrix_exp(_scale(A[0, 0], B[0, 0], rho) * (A[0, 0] @ B[0, 0].T)),
+                          rtol=1e-12, atol=1e-12)
+    assert _spec(E) <= math.exp(rho)
+    # a_1 = s u, a_2 = -s u, b_1 = b_2 = s u: A B^T = 0, B^T A = s^2 [[1, -1], [1, -1]] (nilpotent).
+    A2 = torch.stack([s * u, -s * u], dim=-1).reshape(1, 1, K, 2)
+    B2 = torch.stack([s * u, s * u], dim=-1).reshape(1, 1, K, 2)
+    Phi2, _, _ = el.edge_coefficients(A2, B2, beta, "lowrank", max_norm=rho)
+    assert torch.allclose(eye + A2[0, 0] @ Phi2[0, 0, 0] @ B2[0, 0].T, eye, rtol=0, atol=1e-12)
+    assert _spec(Phi2[0, 0, 0]) <= (math.exp(rho) - 1.0) / rho          # ||c phi_1(cM)|| <= phi_1(rho)
 
 
 def test_an_inactive_cap_changes_no_coefficient() -> None:
@@ -86,7 +127,7 @@ def test_pure_gauge_factors_stay_inverse_pairs_under_the_cap() -> None:
     basis = torch.randn(K, r, generator=g, dtype=torch.float64)
     ctx = el.build_edge_context(xi, beta, T, T, T, T, "pure_gauge", sender_map, basis, max_norm=rho)
     _, B_raw = el.edge_factors(el.rms_normalize(xi), "pure_gauge", sender_map, basis)
-    c = _cap(torch.einsum("...jka,kb->...jab", B_raw, basis), rho)       # (Bt, N)
+    c = torch.tensor([[_scale(basis, B_raw[b, j], rho) for j in range(n)] for b in range(2)], dtype=torch.float64)
     assert bool((c < 1).any())
     eye = torch.eye(K, dtype=torch.float64)
     for b in range(2):
@@ -96,6 +137,7 @@ def test_pure_gauge_factors_stay_inverse_pairs_under_the_cap() -> None:
             assert torch.allclose(g_j, torch.linalg.matrix_exp(c[b, j] * (basis @ B_raw[b, j].T)),
                                   rtol=1e-10, atol=1e-10)
             assert torch.allclose(g_inv @ g_j, eye, rtol=0, atol=1e-10)
+            assert max(_spec(g_j), _spec(g_inv)) <= math.exp(rho) * (1 + 1e-10)
 
 
 def test_the_link_oracle_applies_the_cap() -> None:
@@ -108,7 +150,8 @@ def test_the_link_oracle_applies_the_cap() -> None:
     W_A = torch.randn(K * r, K, generator=g, dtype=torch.float64)
     ctx = el.build_edge_context(xi, beta, T, T, T, T, "lowrank", W_B, W_A, max_norm=rho)
     G = el.edge_link_matrices(ctx)                                       # (1, N, N, K, K)
-    c = _cap(torch.einsum("...jka,...ikb->...ijab", ctx.B, ctx.A), rho)
+    c = _cap(ctx.A, ctx.B, rho)
+    assert bool((c < 1).any())
     for i in range(n):
         for j in range(n):
             exact = torch.linalg.matrix_exp(c[0, i, j] * (ctx.A[0, i] @ ctx.B[0, j].T))
@@ -174,5 +217,20 @@ def test_an_inactive_cap_leaves_the_model_bit_identical() -> None:
 def test_the_cap_keeps_an_overflowing_float32_forward_finite() -> None:
     with pytest.raises(ValueError, match="projected means must contain only finite values"):
         _model(_cfg(), 6.0)(_tokens())
-    logits = _model(_cfg(content_link_edge_max_norm=30.0), 6.0)(_tokens())
-    assert torch.isfinite(logits).all()
+    for rho in (30.0, 3.0):
+        logits = _model(_cfg(content_link_edge_max_norm=rho), 6.0)(_tokens())
+        assert torch.isfinite(logits).all()
+
+
+def test_the_capped_backward_is_finite_at_the_zero_sender_map() -> None:
+    r"""``edge_sender_map`` starts at zero, so :math:`B = 0` and both exponent norms vanish; the cap must not take a
+    square root there, whose derivative would turn the zero gradient of the unscaled branch into NaN."""
+    model = _model(_cfg(content_link_edge_max_norm=3.0), 0.0).train()
+    tokens = _tokens()
+    _, loss, _ = model(tokens, tokens)
+    loss.backward()
+    for name, p in model.named_parameters():
+        if p.grad is not None:
+            assert torch.isfinite(p.grad).all(), name
+    sender = model.relational_operators_by_layer[0].edge_sender_map.grad
+    assert sender is not None and float(sender.abs().max()) > 0.0

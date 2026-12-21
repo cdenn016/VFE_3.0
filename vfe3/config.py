@@ -770,10 +770,12 @@ class VFE3Config:
     content_link_edges:               str             = "off"
     content_link_edge_rank:           int             = 4            # edges on only: factor rank r, 1 <= r <= embed_dim
     # edges on only: None | rho > 0. Caps the edge-link exponent, otherwise unbounded: lowrank E_ij = exp(c_ij A_i B_j^T)
-    # with c_ij = min(1, rho/||B_j^T A_i||_F), pure_gauge B_j -> c_j B_j with c_j = min(1, rho/||B_j^T A||_F); every
-    # link stays an exact group element with ||E|| <= e^rho, and edges below rho are unchanged bit for bit. None = the
-    # uncapped links. At K=128 the uncapped lowrank exponent reached 54 and overflowed float32 (2026-12-20); 30 keeps
-    # an edge message squared inside float32. Not with content_link_latent.
+    # with c_ij = min(1, rho/max(||A_i B_j^T||_F, ||B_j^T A_i||_F)), pure_gauge B_j -> c_j B_j with the same norm of
+    # A B_j^T; every link stays an exact group element with ||E||_2 <= e^rho, and edges below rho are unchanged bit for
+    # bit. None = the uncapped links. At K=128 the uncapped lowrank exponent reached 54 and overflowed float32, and
+    # training drives capped links to the radius: rho=30 (then on ||B_j^T A_i|| alone) let layer-0 links reach 1e13 and
+    # saturated the next routers at kl_max (2026-12-20), so rho sets the usable link gain e^rho. Not with
+    # content_link_latent.
     content_link_edge_max_norm:       Optional[float] = None
 
     # content_link_edges="lowrank" only: the receiver factor A_i becomes a per-context MAP estimate with
