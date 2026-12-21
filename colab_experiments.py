@@ -29,7 +29,7 @@ Suites
                                exchanging their weights), :mod:`vfe3.posthoc.head_routing`.
 * ``"tier1_receiver_links"`` : 3-seed ``paper_arms`` base protocol for H5 (``minimal_agent``, the
                                derived receiver) and H8 (``edges_pure_gauge`` and
-                               ``edges_lowrank`` edge-dependent links), each paired with the
+                               ``edges_lowrank_cap3`` edge-dependent links), each paired with the
                                ``evaluated`` reference; ``receiver_links_arms`` selects the arms.
 * ``"tier2_2512_controls"``  : Matched controls on the ``25.12`` (K=192, 8L, 120k) run:
                                ``2512_decode_constant`` (``decode_covariance="constant"``),
@@ -106,7 +106,7 @@ CONFIG: Dict[str, Any] = {
     "posthoc_eval_stride": 64,           # Shared eval stride for protocol rescore
     "posthoc_k_values": (1, 2, 4, 8, 16, 32),  # posthoc_h6_h7: the H6 truncations (rows keep their k largest weights)
     "posthoc_max_windows": 512,          # posthoc_h6_h7: evenly spaced evaluation windows; None = the whole split
-    "receiver_links_arms": ("minimal_agent", "edges_pure_gauge", "edges_lowrank"),  # tier1_receiver_links arms
+    "receiver_links_arms": ("minimal_agent", "edges_pure_gauge", "edges_lowrank_cap3"),  # tier1_receiver_links arms
 }
 
 TRAINING_SUITES: Tuple[str, ...] = (
@@ -134,18 +134,23 @@ RECEIVER_LINK_ARMS: Dict[str, Tuple[str, Dict[str, Any], str]] = {
         {"content_link_edges": "pure_gauge"},
         "content_link_edges='pure_gauge' (G_ij = g_i e^L g_j^-1, rank content_link_edge_rank), amortized",
     ),
-    "edges_lowrank": (
-        "H8: curved low-rank edge links, exponent capped at 30",
-        {"content_link_edges": "lowrank", "content_link_edge_max_norm": 30.0},
+    # Supersedes the slug "edges_lowrank" (2026-12-20): uncapped, seed 6 overflowed float32 twice (||B_j^T A_i|| = 54
+    # in layer 0); capped at 30 on ||B_j^T A_i|| alone, the layer-0 links reached 1e13, the next routers saturated at
+    # kl_max (seeds 6 and 23 finished at 38.86 and 35.41) and seed 54 overflowed at step 5783. Its Drive runs stay
+    # under the old slug and are not H8 evidence.
+    "edges_lowrank_cap3": (
+        "H8: curved low-rank edge links, link exponent capped at 3 (||E|| <= e^3)",
+        {"content_link_edges": "lowrank", "content_link_edge_max_norm": 3.0},
         "content_link_edges='lowrank' (G_ij = g_i e^L exp(c_ij A_i B_j^T), rank content_link_edge_rank), amortized, "
-        "content_link_edge_max_norm=30 (uncapped, seed 6 overflowed float32 at steps 392 and 864 of two attempts "
-        "with ||B_j^T A_i|| = 54 in layer 0); EXPENSIVE",
+        "content_link_edge_max_norm=3 (c_ij = min(1, 3/max(||A_i B_j^T||, ||B_j^T A_i||)), so every link has "
+        "||E_ij||_2 <= e^3, near the link sizes edges_pure_gauge reached unconstrained); EXPENSIVE",
     ),
     "edges_lowrank_latent": (
         "H8: curved low-rank edge links with per-context receiver factors (uncapped)",
         {"content_link_edges": "lowrank", "content_link_latent": True},
         "content_link_edges='lowrank' with content_link_latent=True (MAP receiver factors); the exponent cap is not "
-        "implemented with latent receivers, so this arm is uncapped and may overflow as edges_lowrank did; EXPENSIVE",
+        "implemented with latent receivers, so this arm is uncapped and may overflow as the uncapped lowrank links "
+        "did; EXPENSIVE",
     ),
 }
 SECOND_CORPORA: Tuple[str, ...] = ("wiki-en", "wiki-ja")

@@ -24,15 +24,26 @@ which the passive action :math:`\mu\to g\mu`, :math:`U\to gU` leaves fixed, so :
 With :math:`B = 0` both modes are the exponential chart exactly.
 
 Exponent cap (``content_link_edge_max_norm`` = :math:`\rho`, off by default). Nothing else bounds the curvature
-exponent, and the link grows as :math:`e^{\lVert B_j^\top A_i\rVert}`; at K=128 trained factors of Frobenius norm
-about 4 reach :math:`\lVert B_j^\top A_i\rVert = 54`, a message of :math:`10^{21}` that overflows the next layer's
-float32 normalization. With the cap, ``"lowrank"`` scales each edge's exponent by
-:math:`c_{ij} = \min(1, \rho/\lVert B_j^\top A_i\rVert_F)`, so :math:`E_{ij} = \exp(c_{ij}A_iB_j^\top)` and
-:math:`\Phi_{ij} = c_{ij}\varphi_1(c_{ij}B_j^\top A_i)`; ``"pure_gauge"`` scales each sender factor,
-:math:`B_j \to c_jB_j` with :math:`c_j = \min(1, \rho/\lVert B_j^\top A\rVert_F)`, which keeps
-:math:`G_{ij} = g_iFg_j^{-1}`. Either way every link is still an exact group element and reference data, with
-:math:`\lVert c\,AB^\top\rVert_2 \le \rho` and so :math:`\lVert E\rVert_2 \le e^{\rho}`; edges below the radius are
-unchanged bit for bit.
+exponent, and the link grows exponentially in it; at K=128 trained factors of Frobenius norm about 4 reach
+:math:`\lVert B_j^\top A_i\rVert = 54`, a message of :math:`10^{21}` that overflows the next layer's float32
+normalization. With the cap, ``"lowrank"`` scales each edge's exponent by :math:`c_{ij} = \min(1, \rho/n_{ij})` with
+
+.. math::
+    n_{ij} = \max\bigl(\lVert A_iB_j^\top\rVert_F, \lVert B_j^\top A_i\rVert_F\bigr),\qquad
+    \lVert A_iB_j^\top\rVert_F^2 = \operatorname{tr}(A_i^\top A_iB_j^\top B_j),
+
+so :math:`E_{ij} = \exp(c_{ij}A_iB_j^\top)` and :math:`\Phi_{ij} = c_{ij}\varphi_1(c_{ij}B_j^\top A_i)`;
+``"pure_gauge"`` scales each sender factor, :math:`B_j \to c_jB_j` with :math:`c_j = \min(1, \rho/n_j)` and
+:math:`n_j = \max(\lVert AB_j^\top\rVert_F, \lVert B_j^\top A\rVert_F)`, which keeps :math:`G_{ij} = g_iFg_j^{-1}`.
+Either way every link is still an exact group element and reference data, and
+:math:`\lVert c\,AB^\top\rVert_2 \le \lVert c\,AB^\top\rVert_F \le \rho` gives
+:math:`\lVert E\rVert_2,\lVert E^{-1}\rVert_2 \le e^{\rho}` (pure gauge: each of :math:`g_i`, :math:`g_j^{-1}`);
+the second entry of the max bounds the :math:`\varphi_1` argument as well, so a large nearly nilpotent
+:math:`B_j^\top A_i` cannot leave a large :math:`\Phi_{ij}` to cancel in :math:`A_i\Phi_{ij}B_j^\top`. A bound on
+:math:`\lVert B_j^\top A_i\rVert` alone controls the spectrum of :math:`A_iB_j^\top` but not its norm. Edges with
+:math:`n \le \rho` are unchanged bit for bit. Training pushes the links to the radius (at :math:`\rho = 30` the
+layer-0 edge parts reached :math:`10^{13}` and the following routers saturated at ``kl_max``), so :math:`\rho` sets
+the largest link gain the model can use.
 
 Pure functions with shape comments; :class:`vfe3.model.relational_operators.RelationalOperators` owns the
 parameters (``edge_receiver_map`` / ``edge_site_basis`` and ``edge_sender_map``) and calls these.
@@ -150,18 +161,41 @@ def validate_max_norm(max_norm: Optional[float]) -> Optional[float]:
     return float(max_norm)
 
 
-def exponent_scale(arg: torch.Tensor, max_norm: float) -> torch.Tensor:   # (..., r, r) -> (...)
-    r""":math:`c = \min(1, \rho/\lVert X\rVert_F)` per exponent :math:`X`; exactly 1 where :math:`\lVert X\rVert_F \le \rho`."""
-    norm = arg.flatten(-2).norm(dim=-1)                                                  # (...)
-    return torch.where(norm > max_norm, max_norm / norm.clamp_min(max_norm), torch.ones_like(norm))
+def exponent_scale(sq_norm: torch.Tensor, max_norm: float) -> torch.Tensor:   # (...) -> (...)
+    r""":math:`c = \min(1, \rho/n)` from the squared exponent norm :math:`n^2`; exactly 1 where :math:`n \le \rho`.
+
+    Works on :math:`n^2` so that no square root is taken at :math:`n = 0` (``edge_sender_map`` starts at zero), where
+    its derivative would turn the zero gradient of the unscaled branch into NaN."""
+    capped = sq_norm > max_norm * max_norm
+    return torch.where(capped, max_norm * torch.rsqrt(sq_norm.clamp_min(max_norm * max_norm)), torch.ones_like(sq_norm))
 
 
-def _capped_phi1(arg: torch.Tensor, max_norm: Optional[float]) -> torch.Tensor:    # (..., r, r)
-    r""":math:`c\,\varphi_1(cX)` with the cap's scale, so that :math:`I + Ac\varphi_1(cB^\top A)B^\top = e^{cAB^\top}`;
-    :math:`\varphi_1(X)` itself without a cap."""
+def outer_sq_norms(A: torch.Tensor, B: torch.Tensor) -> torch.Tensor:
+    r""":math:`\lVert A_iB_j^\top\rVert_F^2 = \operatorname{tr}(A_i^\top A_iB_j^\top B_j)` from the r x r Gram matrices.
+
+    Per receiver-sender pair, ``(..., N, N)``, for per-token receiver factors ``A`` ``(..., N, K, r)`` (lowrank); per
+    sender, ``(..., N)``, for the shared basis ``A`` ``(K, r)`` (pure gauge). ``B`` is ``(..., N, K, r)``."""
+    GA = A.transpose(-1, -2) @ A                                                         # (..., N, r, r) or (r, r)
+    GB = B.transpose(-1, -2) @ B                                                         # (..., N, r, r)
+    if A.dim() == 2:
+        return torch.einsum("ab,...jab->...j", GA, GB).clamp_min(0.0)                    # (..., N)
+    return torch.einsum("...iab,...jab->...ij", GA, GB).clamp_min(0.0)                   # (..., N, N)
+
+
+def _capped_phi1(
+    arg:      torch.Tensor,            # (..., r, r) exponent B_j^T A_i
+    max_norm: Optional[float],
+    outer_sq: Optional[torch.Tensor] = None,   # (...) ||A_i B_j^T||_F^2 of the same exponents
+) -> torch.Tensor:                     # (..., r, r)
+    r""":math:`c\,\varphi_1(cX)` with the cap's scale :math:`c = \min(1, \rho/\max(\lVert AB^\top\rVert_F,
+    \lVert X\rVert_F))`, so that :math:`I + Ac\varphi_1(cB^\top A)B^\top = e^{cAB^\top}`; :math:`\varphi_1(X)` itself
+    without a cap."""
     if max_norm is None:
         return phi1(arg)
-    c = exponent_scale(arg, max_norm)[..., None, None]                                   # (..., 1, 1)
+    sq = arg.square().sum(dim=(-2, -1))                                                  # (...) ||B_j^T A_i||_F^2
+    if outer_sq is not None:
+        sq = torch.maximum(sq, outer_sq)
+    c = exponent_scale(sq, max_norm)[..., None, None]                                    # (..., 1, 1)
     return c * phi1(c * arg)
 
 
@@ -186,7 +220,9 @@ def edge_coefficients(
     returned per sender, ``(..., N, r, r)``; the edge coefficient is :math:`\Phi_j` on routed pairs and 0 elsewhere,
     which the consumers apply through the mask (audit 2026-10-20 item 51). :math:`g_i` uses
     :math:`\varphi_1(B_i^\top A)`. With ``max_norm`` the lowrank coefficient is :math:`c_{ij}\varphi_1(c_{ij}B_j^\top A_i)`
-    (:func:`exponent_scale`); the pure-gauge cap is applied to the sender factors before this call.
+    with :math:`c_{ij} = \min(1, \rho/\max(\lVert A_iB_j^\top\rVert_F, \lVert B_j^\top A_i\rVert_F))`
+    (:func:`exponent_scale`, :func:`outer_sq_norms`), computed on the routed pairs only; the pure-gauge cap is applied
+    to the sender factors before this call.
     """
     if max_norm is not None and mode != "lowrank":
         raise ValueError("edge_coefficients: the pure-gauge cap scales the sender factors (build_edge_context), "
@@ -195,12 +231,16 @@ def edge_coefficients(
     if mode == "lowrank":
         arg = torch.einsum("...jka,...ikb->...ijab", B, A)                              # (..., N, N, r, r) B_j^T A_i
         arg = torch.where(mask[..., None, None], arg, torch.zeros_like(arg))
+        outer_sq = None
+        if max_norm is not None:                                                         # (..., N, N) ||A_i B_j^T||_F^2
+            outer_sq = torch.where(mask, outer_sq_norms(A, B), torch.zeros((), dtype=arg.dtype, device=arg.device))
         if not causal:
-            return _capped_phi1(arg, max_norm), None, mask
+            return _capped_phi1(arg, max_norm, outer_sq), None, mask
         N, r = arg.shape[-3], arg.shape[-1]
         rows, cols = torch.tril_indices(N, N, device=arg.device)                        # (P,) pairs j <= i
         Phi = torch.eye(r, dtype=arg.dtype, device=arg.device).expand(arg.shape).clone()   # phi_1(0) = I
-        Phi[..., rows, cols, :, :] = _capped_phi1(arg[..., rows, cols, :, :], max_norm)  # (..., P, r, r)
+        Phi[..., rows, cols, :, :] = _capped_phi1(                                       # (..., P, r, r)
+            arg[..., rows, cols, :, :], max_norm, None if outer_sq is None else outer_sq[..., rows, cols])
         return Phi, None, mask
     BA = torch.einsum("...jka,kb->...jab", B, A)                                         # (..., N, r, r) B_j^T A
     sender = -phi1(-BA)                                                                  # (..., N, r, r) Phi_j
@@ -269,7 +309,8 @@ def build_edge_context(
     H, K = beta.shape[-3], xi.shape[-1]
     A, B = edge_factors(rms_normalize(xi), mode, sender_map, receiver_param)
     if max_norm is not None and mode == "pure_gauge":
-        c = exponent_scale(torch.einsum("...jka,kb->...jab", B, A), max_norm)             # (..., N) c_j
+        BA = torch.einsum("...jka,kb->...jab", B, A)                                     # (..., N, r, r) B_j^T A
+        c = exponent_scale(torch.maximum(BA.square().sum(dim=(-2, -1)), outer_sq_norms(A, B)), max_norm)   # (..., N)
         B = c[..., None, None] * B
     B_ref = R.transpose(-1, -2) @ B                                                      # (..., N, K, r)
     values = torch.einsum("hsk,...nk->...nhs", T.reshape(H, K // H, K), xi)              # (..., N, H, d) v_j^h
@@ -564,7 +605,8 @@ def edge_link_matrices(ctx: EdgeContext) -> torch.Tensor:             # (..., N,
     K = ctx.F.shape[-1]
     eye = torch.eye(K, dtype=ctx.F.dtype, device=ctx.F.device)
     if ctx.mode == "lowrank":
-        Phi = _capped_phi1(torch.einsum("...jka,...ikb->...ijab", ctx.B, ctx.A), ctx.max_norm)   # (..., N, N, r, r)
+        outer_sq = None if ctx.max_norm is None else outer_sq_norms(ctx.A, ctx.B)            # (..., N, N)
+        Phi = _capped_phi1(torch.einsum("...jka,...ikb->...ijab", ctx.B, ctx.A), ctx.max_norm, outer_sq)   # (..., N, N, r, r)
         E = eye + ctx.A.unsqueeze(-3) @ Phi @ ctx.B.unsqueeze(-4).transpose(-1, -2)
         return ctx.F @ E
     sender = -phi1(-torch.einsum("...jka,kb->...jab", ctx.B, ctx.A))                    # (..., N, r, r)

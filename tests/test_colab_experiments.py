@@ -272,17 +272,24 @@ def test_dry_run_mode_validates_all_suites_without_training(tmp_path: Path) -> N
 def test_receiver_links_suite_changes_one_setting_per_arm() -> None:
     specs = ce.build_suite_specs("tier1_receiver_links", compute_counts=True)
     by_slug = {s.arm_slug: s for s in specs}
-    assert list(by_slug) == ["evaluated", "minimal_agent", "edges_pure_gauge", "edges_lowrank"]
+    assert list(by_slug) == ["evaluated", "minimal_agent", "edges_pure_gauge", "edges_lowrank_cap3"]
     evaluated = by_slug["evaluated"]
     assert evaluated.reference_slug is None
     assert (evaluated.cfg.predictive_readout, evaluated.cfg.content_link_edges) == ("kernel", "off")
     assert by_slug["minimal_agent"].cfg.predictive_readout == "minimal_agent"
     assert by_slug["edges_pure_gauge"].cfg.content_link_edges == "pure_gauge"
-    assert by_slug["edges_lowrank"].cfg.content_link_edges == "lowrank"
-    # The curved arm caps its edge exponent (it overflowed float32 uncapped); the pure-gauge control does not.
-    assert by_slug["edges_lowrank"].cfg.content_link_edge_max_norm == 30.0
+    assert by_slug["edges_lowrank_cap3"].cfg.content_link_edges == "lowrank"
+    # The curved arm caps its link exponent at 3 (uncapped it overflowed float32; at 30 its links reached 1e13); the
+    # pure-gauge control is uncapped.
+    assert by_slug["edges_lowrank_cap3"].cfg.content_link_edge_max_norm == 3.0
     assert by_slug["edges_pure_gauge"].cfg.content_link_edge_max_norm is None
     assert evaluated.cfg.content_link_edge_max_norm is None
+    # The superseded slug is gone, and the new labels match none of its Drive run folders, so the suite neither skips
+    # the new arm as completed nor resumes it from the old checkpoints.
+    assert "edges_lowrank" not in ce.RECEIVER_LINK_ARMS
+    for old in ("35.41_edges_lowrank_s23_d23", "38.86_edges_lowrank_s6_d3", "_in_progress_edges_lowrank_s54_d54"):
+        assert not any(ce._matches_label_dir(old, ce.run_label("edges_lowrank_cap3", s, d))
+                       for s, d in by_slug["edges_lowrank_cap3"].seeds)
     for spec in specs:
         assert spec.seeds == [(6, 3), (23, 23), (54, 54)]
         assert spec.cfg.predictive_covariance == "passthrough"            # both receivers keep the covariance
