@@ -360,6 +360,79 @@ def test_posthoc_h6_h7_suite_dispatch(tmp_path: Path, monkeypatch: pytest.Monkey
     assert (drive_root / "posthoc_h6_h7" / "35.06_evaluated_s6_d3_head_routing_validation.json").is_file()
 
 
+def test_posthoc_h8_suite_dispatch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import inspect
+
+    import vfe3.posthoc.edge_holonomy as eh
+    from vfe3.posthoc.interventions import NotApplicable
+
+    assert "posthoc_h8" in ce.POSTHOC_SUITES and "posthoc_h8" in ce.VALID_SUITES
+    signature = inspect.signature(eh.run_checkpoint_edge_holonomy)
+    for kw in ("split", "max_seq_len", "eval_stride", "device", "n_triangles", "max_windows", "out_path"):
+        assert kw in signature.parameters, f"run_checkpoint_edge_holonomy missing parameter {kw!r}"
+
+    drive_root = tmp_path / "drive"
+    runs: dict[str, Path] = {}
+    for slug, name, edges in (
+        ("edges_pure_gauge", "34.40_edges_pure_gauge_s6_d3", {"content_link_edges": "pure_gauge"}),
+        ("edges_lowrank_cap3", "35.00_edges_lowrank_cap3_s6_d3",
+         {"content_link_edges": "lowrank", "content_link_edge_max_norm": 3.0}),
+        ("evaluated", "35.06_evaluated_s6_d3", {"content_link_edges": "off"}),
+        ("edges_lowrank", "38.86_edges_lowrank_s6_d3", {"content_link_edges": "lowrank"}),   # the superseded slug
+    ):
+        run = _write_fake_run(drive_root / "tier1_receiver_links" / slug, name, seed=6, data_seed=3)
+        (run / "config.json").write_text(
+            json.dumps({"dataset": "wikitext-103", "config": {"seed": 6, **edges}}), encoding="utf-8")
+        (run / "best_model.pt").write_bytes(b"fake-vfe")
+        runs[slug] = run
+    calls: list[tuple] = []
+
+    def fake_h8(run_dir, *, split="validation", max_seq_len=None, eval_stride=None, device="cpu",
+                n_triangles=256, max_windows=None, out_path=None):
+        name = Path(run_dir).name
+        calls.append((name, split, max_seq_len, eval_stride, n_triangles, max_windows))
+        if "evaluated" in name:
+            raise NotApplicable("content_link_edges='off'")
+        curved = "lowrank" in name
+        stat = {"mean": 0.7 if curved else 2e-13, "rms": 0.8, "q10": 0.1, "q50": 0.6 if curved else 1e-13,
+                "q90": 1.4, "max": 2.0}
+        out = {"mode": "lowrank" if curved else "pure_gauge", "max_norm": 3.0 if "cap3" in name else None,
+               "layers": [{"layer": 0, "n_triangles": 8, "edge_loop_defect": stat, "class_defect": stat,
+                           "edge_part_norm": stat}]}
+        Path(out_path).write_text(json.dumps(out), encoding="utf-8")
+        return out
+
+    monkeypatch.setattr(eh, "run_checkpoint_edge_holonomy", fake_h8)
+    base = {**ce.CONFIG, "suite": "posthoc_h8", "require_clean_git": False, "device": "cpu",
+            "local_work_dir": str(tmp_path / "local"), "drive_sync_dir": str(drive_root)}
+    assert ce.run_suite({**base, "dry_run": True}) == {"dry_run": True, "suite": "posthoc_h8", "n_specs": 0}
+    assert calls == []
+
+    # Auto-discovery scores the edge-link arms of RECEIVER_LINK_ARMS only: not the reference, not the old slug.
+    result = ce.run_suite({**base, "dry_run": False})
+    assert [c[0] for c in calls] == [runs["edges_lowrank_cap3"].name, runs["edges_pure_gauge"].name]
+    assert calls[0][1:] == ("validation", 256, 64, 256, 64)
+    reports = {r["run_name"]: r for r in result["reports"]}
+    assert set(reports) == {runs["edges_lowrank_cap3"].name, runs["edges_pure_gauge"].name}
+    assert reports[runs["edges_lowrank_cap3"].name]["mode"] == "lowrank"
+    assert reports[runs["edges_lowrank_cap3"].name]["layers"][0]["edge_loop_defect"]["q50"] == 0.6
+    assert (drive_root / "posthoc_h8" / "35.00_edges_lowrank_cap3_s6_d3_edge_holonomy_validation.json").is_file()
+    manifest = json.loads((drive_root / "colab_manifest.json").read_text(encoding="utf-8"))
+    assert len(manifest["posthoc_h8"]["reports"]) == 2
+    summary = (drive_root / "colab_summary.md").read_text(encoding="utf-8")
+    assert "Post-Hoc H8" in summary
+    assert "35.00_edges_lowrank_cap3_s6_d3" in summary and "34.40_edges_pure_gauge_s6_d3" in summary
+
+    # An explicit list is scored as given; a run without edge links is recorded, not raised.
+    calls.clear()
+    explicit = ce.run_suite({**base, "dry_run": False,
+                             "posthoc_checkpoints": [str(runs["edges_lowrank"]), str(runs["evaluated"])]})
+    assert [c[0] for c in calls] == [runs["edges_lowrank"].name, runs["evaluated"].name]
+    by_name = {r["run_name"]: r for r in explicit["reports"]}
+    assert by_name[runs["edges_lowrank"].name]["mode"] == "lowrank"
+    assert "content_link_edges" in by_name[runs["evaluated"].name]["not_applicable"]
+
+
 # ------------------------------------------------------------------------------------------------
 # 3. Skip-completed, checkpoint-resume, Drive sync, and manifest / markdown summary
 # ------------------------------------------------------------------------------------------------
