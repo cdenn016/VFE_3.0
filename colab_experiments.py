@@ -27,6 +27,10 @@ Suites
 * ``"posthoc_h6_h7"``        : Routing interventions on saved checkpoints for H6 (every row keeps
                                its ``k`` largest weights) and H7 (one head silenced, or two heads
                                exchanging their weights), :mod:`vfe3.posthoc.head_routing`.
+* ``"posthoc_h8"``           : Triangle holonomy of the edge-dependent links of saved checkpoints for H8
+                               (the Frobenius defect of the edge loop, zero on the pure-gauge control),
+                               :mod:`vfe3.posthoc.edge_holonomy`. Auto-discovery takes the completed
+                               edge-link arms of ``RECEIVER_LINK_ARMS``.
 * ``"tier1_receiver_links"`` : 3-seed ``paper_arms`` base protocol for H5 (``minimal_agent``, the
                                derived receiver) and H8 (``edges_pure_gauge`` and
                                ``edges_lowrank_cap3`` edge-dependent links), each paired with the
@@ -83,8 +87,9 @@ ROOT = Path(__file__).resolve().parent
 # ================================================================================================
 
 CONFIG: Dict[str, Any] = {
-    "suite": "tier1_nongroup",           # "posthoc_f1_f4" | "tier1_nongroup" | "tier1_covariant_rest"
-                                         # | "tier1_corpora" | "tier2_2512_controls" | "all"
+    "suite": "tier1_nongroup",           # "posthoc_f1_f4" | "posthoc_h6_h7" | "posthoc_h8" | "tier1_nongroup"
+                                         # | "tier1_covariant_rest" | "tier1_corpora" | "tier1_receiver_links"
+                                         # | "tier2_2512_controls" | "all"
     "dry_run": False,                    # True: validate all configs & print param counts without training
     "require_clean_git": True,           # True: refuse JMLR training runs on a dirty git tree
     "seeds": [6, 23, 54],                # Model seeds for Tier 1 suites
@@ -106,6 +111,8 @@ CONFIG: Dict[str, Any] = {
     "posthoc_eval_stride": 64,           # Shared eval stride for protocol rescore
     "posthoc_k_values": (1, 2, 4, 8, 16, 32),  # posthoc_h6_h7: the H6 truncations (rows keep their k largest weights)
     "posthoc_max_windows": 512,          # posthoc_h6_h7: evenly spaced evaluation windows; None = the whole split
+    "posthoc_h8_windows": 64,            # posthoc_h8: evenly spaced evaluation windows; None = the whole split
+    "posthoc_h8_triangles": 256,         # posthoc_h8: sampled triangles per window and layer
     "receiver_links_arms": ("minimal_agent", "edges_pure_gauge", "edges_lowrank_cap3"),  # tier1_receiver_links arms
 }
 
@@ -116,7 +123,7 @@ TRAINING_SUITES: Tuple[str, ...] = (
     "tier1_receiver_links",
     "tier2_2512_controls",
 )
-POSTHOC_SUITES: Tuple[str, ...] = ("posthoc_f1_f4", "posthoc_h6_h7")
+POSTHOC_SUITES: Tuple[str, ...] = ("posthoc_f1_f4", "posthoc_h6_h7", "posthoc_h8")
 VALID_SUITES: Tuple[str, ...] = (*POSTHOC_SUITES, *TRAINING_SUITES, "all")
 
 # tier1_receiver_links: slug -> (label, overrides of the k128 base, note). The base already uses the exponential
@@ -1600,6 +1607,43 @@ def render_summary_markdown(manifest: Mapping[str, Any]) -> str:
                 "",
             ])
 
+    h8 = manifest.get("posthoc_h8")
+    if isinstance(h8, Mapping) and h8.get("reports"):
+        lines.extend([
+            "## Post-Hoc H8 Edge-Loop Holonomy",
+            "",
+            "Per layer, over path-weighted strict triangles: the edge-loop defect `||Q_ijk - I||_F` "
+            "(`Q_ijk = E_jk E_ik^-1 E_ij g_j`; the triangle holonomy is conjugate to `Q_ijk e^L`, and `Q_ijk = I` "
+            "on the pure-gauge control), the class defect `||(Q_ijk - I) e^L||_F / ||e^L||_F`, and the edge "
+            "part `||E - I||_F`.",
+            "",
+            "| Checkpoint | Mode | Cap | Layer | Triangles | Loop defect q50 | Loop defect q90 | "
+            "Class defect q50 | Edge part q50 |",
+            "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ])
+
+        def _sci(stat: Any, key: str) -> str:
+            val = _finite_float(stat.get(key)) if isinstance(stat, Mapping) else None
+            return f"{val:.3e}" if val is not None else "--"
+
+        skipped: List[str] = []
+        for rec in h8["reports"]:
+            if rec.get("not_applicable"):
+                skipped.append(f"- `{rec.get('run_name', '')}`: {rec['not_applicable']}")
+                continue
+            cap = _finite_float(rec.get("max_norm"))
+            for row in rec.get("layers") or []:
+                lines.append(
+                    f"| `{rec.get('run_name', '')}` | `{rec.get('mode', '')}` | "
+                    f"{f'{cap:g}' if cap is not None else '--'} | {row.get('layer', '')} | "
+                    f"{row.get('n_triangles', '')} | {_sci(row.get('edge_loop_defect'), 'q50')} | "
+                    f"{_sci(row.get('edge_loop_defect'), 'q90')} | {_sci(row.get('class_defect'), 'q50')} | "
+                    f"{_sci(row.get('edge_part_norm'), 'q50')} |"
+                )
+        lines.append("")
+        if skipped:
+            lines.extend(["Not applicable:", "", *skipped, ""])
+
     if latex_rows:
         lines.extend([
             "## Paper-Ready LaTeX Table Rows (`booktabs`)",
@@ -1883,6 +1927,91 @@ def run_posthoc_h6_h7_suite(
     return payload
 
 
+def _run_config_value(run_dir: Path, key: str) -> Any:
+    r"""``key`` of the model configuration in ``run_dir/config.json`` (nested under ``config`` or flat), else None."""
+    cfg_path = Path(run_dir) / "config.json"
+    if not cfg_path.is_file():
+        return None
+    try:
+        payload = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    raw = payload.get("config", payload) if isinstance(payload, dict) else {}
+    return raw.get(key) if isinstance(raw, dict) else None
+
+
+def discover_edge_link_checkpoints(cfg: Mapping[str, Any], search_roots: Sequence[Path]) -> List[Path]:
+    r"""The checkpoints ``posthoc_h8`` scores: explicit ``posthoc_checkpoints``, or the completed edge-link arms.
+
+    Auto-discovery keeps a run when its ``config.json`` has ``content_link_edges`` on and its arm folder is a
+    slug of :data:`RECEIVER_LINK_ARMS`, so the reference arm and the runs under a superseded slug are left out
+    before any checkpoint is loaded. An explicit list is returned as given.
+    """
+    if cfg.get("posthoc_checkpoints"):
+        return [Path(p) for p in cfg["posthoc_checkpoints"]]
+    return [run_dir for run_dir in discover_posthoc_checkpoints(cfg, search_roots)
+            if run_dir.parent.name in RECEIVER_LINK_ARMS
+            and _run_config_value(run_dir, "content_link_edges") not in (None, "off")]
+
+
+def run_posthoc_h8_suite(
+    cfg: Mapping[str, Any],
+    *,
+    local_work_dir: Path,
+    drive_sync_dir: Optional[Path],
+    manifest: Dict[str, Any],
+    logger: logging.Logger,
+) -> Dict[str, Any]:
+    r"""Measure the edge-loop holonomy of the edge-link checkpoints (:mod:`vfe3.posthoc.edge_holonomy`)."""
+    from vfe3.posthoc.edge_holonomy import run_checkpoint_edge_holonomy
+    from vfe3.posthoc.interventions import NotApplicable
+
+    search_roots = [p for p in (drive_sync_dir, local_work_dir) if p is not None]
+    checkpoints = discover_edge_link_checkpoints(cfg, search_roots)
+    if not checkpoints:
+        logger.warning("posthoc_h8: no edge-link checkpoints configured or discovered under %s",
+                       [str(p) for p in search_roots])
+        return {"reports": []}
+
+    device = cfg.get("device") or ("cuda" if _cuda_available() else "cpu")
+    split = str(cfg.get("posthoc_split", "validation"))
+    max_windows = cfg.get("posthoc_h8_windows", 64)
+    posthoc_dir = local_work_dir / "posthoc_h8"
+    posthoc_dir.mkdir(parents=True, exist_ok=True)
+
+    reports: List[Dict[str, Any]] = []
+    for run_dir in checkpoints:
+        out_json = posthoc_dir / f"{run_dir.name}_edge_holonomy_{split}.json"
+        logger.info("Measuring the H8 edge-loop holonomy of %s (split=%s)...", run_dir, split)
+        try:
+            result = run_checkpoint_edge_holonomy(
+                run_dir,
+                split=split,
+                max_seq_len=int(cfg.get("posthoc_max_seq_len", 256)),
+                eval_stride=int(cfg.get("posthoc_eval_stride", 64)),
+                device=device,
+                n_triangles=int(cfg.get("posthoc_h8_triangles", 256)),
+                max_windows=None if max_windows is None else int(max_windows),
+                out_path=out_json,
+            )
+        except NotApplicable as exc:
+            # A checkpoint without edge links has the shared holonomy class on every triangle; recorded, not run.
+            logger.info("SKIP %s: %s", run_dir, exc)
+            reports.append({"run_dir": str(run_dir), "run_name": run_dir.name, "split": split,
+                            "not_applicable": str(exc)})
+            continue
+        reports.append({"run_dir": str(run_dir), "run_name": run_dir.name, "split": split,
+                        "out_path": str(out_json), "mode": result.get("mode"), "max_norm": result.get("max_norm"),
+                        "layers": result["layers"]})
+        if drive_sync_dir is not None and out_json.is_file():
+            sync_file_to_drive(out_json, Path(drive_sync_dir) / "posthoc_h8" / out_json.name)
+
+    payload = {"reports": reports}
+    manifest["posthoc_h8"] = payload
+    update_manifest_and_summary(local_work_dir, drive_sync_dir, manifest)
+    return payload
+
+
 # ================================================================================================
 # EXECUTION DRIVER
 # ================================================================================================
@@ -1940,7 +2069,8 @@ def run_suite(
 
     if cfg["dry_run"]:
         if suite_name in POSTHOC_SUITES:
-            ckpts = discover_posthoc_checkpoints(cfg, search_roots)
+            discover = discover_edge_link_checkpoints if suite_name == "posthoc_h8" else discover_posthoc_checkpoints
+            ckpts = discover(cfg, search_roots)
             print(f"DRY_RUN {suite_name} checkpoints ({len(ckpts)}): {[str(c) for c in ckpts]}", flush=True)
         return {"dry_run": True, "suite": suite_name, "n_specs": len(specs)}
 
@@ -1960,6 +2090,14 @@ def run_suite(
         )
     if suite_name == "posthoc_h6_h7":
         return run_posthoc_h6_h7_suite(
+            cfg,
+            local_work_dir=local_work_dir,
+            drive_sync_dir=drive_sync_dir,
+            manifest=manifest,
+            logger=logger,
+        )
+    if suite_name == "posthoc_h8":
+        return run_posthoc_h8_suite(
             cfg,
             local_work_dir=local_work_dir,
             drive_sync_dir=drive_sync_dir,
