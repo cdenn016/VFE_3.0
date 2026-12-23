@@ -45,7 +45,17 @@ Per sampled triangle, with :math:`D = Q_{ijk} - I` (:data:`STATISTICS`):
                       + c_{ij}\operatorname{tr}(B_j^\top A_i)`. A class function.
 ``edge_part_norm``    the mean of :math:`\lVert E_{ab} - I\rVert_F` over the three edges, the size of the links
                       the triangle is built from (nonzero on the control).
+``exponent_norm``     the mean over the three edges of :math:`n_{ab} = \max(\lVert A_aB_b^\top\rVert_F,
+                      \lVert B_b^\top A_a\rVert_F)`, the norm that ``content_link_edge_max_norm`` bounds. In the
+                      curved mode it is taken before the cap, so it shows how far the factors reach past it; in
+                      the pure-gauge mode it is that of the sender factors the forward used, which the context
+                      has already capped.
 ==================  ===============================================================================================
+
+Each layer row also carries ``capped_fraction``, the share of the sampled triangles' edges with
+:math:`n_{ab} > \rho`, on which the cap acts (:math:`c_{ab} < 1`). It is reported for the curved mode under a cap
+and is None otherwise: without a cap no edge is scaled, and the pure-gauge context keeps only capped factors, from
+which the cap's action cannot be read.
 
 Triangles are drawn with probability proportional to the head-mean two-step path weight
 :math:`\bar\beta_{ij}\bar\beta_{jk}` among the strict triangles whose three edges are routed, so the summaries
@@ -71,7 +81,8 @@ from vfe3.model import edge_links
 from vfe3.posthoc.head_routing import _shadow
 from vfe3.posthoc.interventions import NotApplicable
 
-STATISTICS: Tuple[str, ...] = ("edge_loop_defect", "class_defect", "trace_defect", "logdet_defect", "edge_part_norm")
+STATISTICS: Tuple[str, ...] = ("edge_loop_defect", "class_defect", "trace_defect", "logdet_defect", "edge_part_norm",
+                               "exponent_norm")
 QUANTILES: Tuple[float, ...] = (0.1, 0.5, 0.9)
 DEFAULT_TRIANGLES: int = 256               # sampled triangles per sequence and layer
 DEFAULT_WINDOWS:   int = 64                # evenly spaced evaluation windows
@@ -84,6 +95,11 @@ DEFINITIONS: Dict[str, str] = {
     "trace_defect": "tr((Q_ijk - I) e^L) / ||e^L||_F = (tr H_ijk - tr e^L) / ||e^L||_F, signed",
     "logdet_defect": "log|det Q_ijk| = log|det H_ijk| - tr L, signed",
     "edge_part_norm": "mean of ||E_ab - I||_F over the edges jk, ik, ij",
+    "exponent_norm": "mean over the edges jk, ik, ij of n_ab = max(||A_a B_b^T||_F, ||B_b^T A_a||_F), the norm "
+                     "content_link_edge_max_norm bounds; before the cap in the curved mode, and of the capped "
+                     "sender factors the forward used in the pure-gauge mode",
+    "capped_fraction": "share of the sampled triangles' edges with n_ab above the cap (c_ab < 1); null without a "
+                       "cap and in the pure-gauge mode, whose context keeps only capped factors",
     "sampling": "strict triangles with all three edges routed, drawn in proportion to the head-mean path "
                 "weight beta_ij beta_jk",
     "summary": "mean, root mean square and quantiles over the finite sampled values; max is the largest "
@@ -103,6 +119,8 @@ class TriangleFactors(NamedTuple):
     E_ij:      torch.Tensor            # (T, K, K) E_ij
     g_j:       torch.Tensor            # (T, K, K) g_j (the identity in the curved mode)
     part_norm: torch.Tensor            # (T,) mean of ||E_ab - I||_F over the edges jk, ik, ij
+    exponent_norm: torch.Tensor        # (T,) mean of n_ab over those edges (curved: before the cap)
+    capped:    torch.Tensor            # (T,) share of those edges the curved cap scales (zero otherwise)
 
 
 def lowrank_exponential(
@@ -123,24 +141,27 @@ def _edge(
     a:        torch.Tensor,            # (T,) receivers
     b:        torch.Tensor,            # (T,) senders
     max_norm: Optional[float],
-) -> Tuple[torch.Tensor, torch.Tensor]:   # E_ab and E_ab^{-1}, (T, K, K) each
-    r""":math:`E_{ab}` and its inverse in closed form.
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    r""":math:`E_{ab}` and its inverse in closed form ``(T, K, K)``, then :math:`n_{ab}` and the capped mark ``(T,)``.
 
-    Curved: :math:`E_{ab} = \exp(c_{ab}A_aB_b^\top)` with the cap's scale
-    :math:`c_{ab} = \min(1, \rho/\max(\lVert A_aB_b^\top\rVert_F, \lVert B_b^\top A_a\rVert_F))` of
-    :func:`vfe3.model.edge_links.exponent_scale`. Pure gauge: :math:`E_{ab} = \exp(-AB_b^\top) = g_b^{-1}`, the
-    cap already applied to the sender factors of the context.
+    Curved: :math:`E_{ab} = \exp(c_{ab}A_aB_b^\top)` with the cap's scale :math:`c_{ab} = \min(1, \rho/n_{ab})`,
+    :math:`n_{ab} = \max(\lVert A_aB_b^\top\rVert_F, \lVert B_b^\top A_a\rVert_F)`, of
+    :func:`vfe3.model.edge_links.exponent_scale`; the edge is capped where :math:`n_{ab} > \rho`, the condition of
+    that function, and :math:`n_{ab}` is returned before the cap. Pure gauge: :math:`E_{ab} = \exp(-AB_b^\top) =
+    g_b^{-1}`, the cap already applied to the sender factors of the context, so no edge is marked.
     """
     Bb = B[b]                                                                # (T, K, r)
+    Aa = A.expand(Bb.shape[0], *A.shape) if mode == "pure_gauge" else A[a]   # (T, K, r)
+    inner = (Bb.transpose(-1, -2) @ Aa).square().sum(dim=(-2, -1))           # (T,) ||B_b^T A_a||_F^2
+    outer = ((Aa.transpose(-1, -2) @ Aa) * (Bb.transpose(-1, -2) @ Bb)).sum(dim=(-2, -1)).clamp_min(0.0)   # ||A_a B_b^T||_F^2
+    sq = torch.maximum(inner, outer)                                         # (T,) n_ab^2
+    capped = torch.zeros_like(sq, dtype=torch.bool)
     if mode == "pure_gauge":
-        Aa = A.expand(Bb.shape[0], *A.shape)                                 # (T, K, r)
-        return lowrank_exponential(Aa, Bb, -1.0), lowrank_exponential(Aa, Bb, 1.0)
-    Aa = A[a]                                                                # (T, K, r)
+        return lowrank_exponential(Aa, Bb, -1.0), lowrank_exponential(Aa, Bb, 1.0), sq.sqrt(), capped
     if max_norm is not None:
-        inner = (Bb.transpose(-1, -2) @ Aa).square().sum(dim=(-2, -1))       # (T,) ||B_b^T A_a||_F^2
-        outer = ((Aa.transpose(-1, -2) @ Aa) * (Bb.transpose(-1, -2) @ Bb)).sum(dim=(-2, -1)).clamp_min(0.0)
-        Aa = edge_links.exponent_scale(torch.maximum(inner, outer), float(max_norm))[:, None, None] * Aa
-    return lowrank_exponential(Aa, Bb, 1.0), lowrank_exponential(Aa, Bb, -1.0)
+        capped = sq > float(max_norm) * float(max_norm)
+        Aa = edge_links.exponent_scale(sq, float(max_norm))[:, None, None] * Aa
+    return lowrank_exponential(Aa, Bb, 1.0), lowrank_exponential(Aa, Bb, -1.0), sq.sqrt(), capped
 
 
 def triangle_factors(
@@ -158,13 +179,15 @@ def triangle_factors(
     if mode not in ("lowrank", "pure_gauge"):
         raise ValueError(f"mode must be 'lowrank' or 'pure_gauge', got {mode!r}")
     A, B = A.to(torch.float64), B.to(torch.float64)
-    E_jk, _ = _edge(mode, A, B, j, k, max_norm)
-    E_ik, E_ik_inv = _edge(mode, A, B, i, k, max_norm)
-    E_ij, E_ij_inv = _edge(mode, A, B, i, j, max_norm)
+    E_jk, _, n_jk, c_jk = _edge(mode, A, B, j, k, max_norm)
+    E_ik, E_ik_inv, n_ik, c_ik = _edge(mode, A, B, i, k, max_norm)
+    E_ij, E_ij_inv, n_ij, c_ij = _edge(mode, A, B, i, j, max_norm)
     eye = torch.eye(B.shape[-2], dtype=torch.float64, device=B.device)
     g_j = E_ij_inv if mode == "pure_gauge" else eye.expand_as(E_ij)          # pure gauge: E_ij^{-1} = g_j
     part = sum(torch.linalg.matrix_norm(E - eye) for E in (E_jk, E_ik, E_ij)) / 3.0
-    return TriangleFactors(E_jk, E_ik_inv, E_ij, g_j, part)
+    exponent = (n_jk + n_ik + n_ij) / 3.0                                    # (T,)
+    capped = sum(c.to(torch.float64) for c in (c_jk, c_ik, c_ij)) / 3.0      # (T,)
+    return TriangleFactors(E_jk, E_ik_inv, E_ij, g_j, part, exponent, capped)
 
 
 def edge_loop(factors: TriangleFactors) -> torch.Tensor:                     # (T, K, K)
@@ -184,7 +207,7 @@ def triangle_statistics(
     Q: torch.Tensor,                   # (T, K, K) edge loops
     F: torch.Tensor,                   # (K, K) e^{L}
 ) -> Dict[str, torch.Tensor]:          # (T,) each
-    r"""The four defects of each edge loop (module docstring); ``edge_part_norm`` comes from the factors."""
+    r"""The four defects of each edge loop (module docstring); ``edge_part_norm`` and ``exponent_norm`` come from the factors."""
     Q = Q.to(torch.float64)
     F = F.to(torch.float64)
     D = Q - torch.eye(Q.shape[-1], dtype=torch.float64, device=Q.device)     # (T, K, K)
@@ -336,8 +359,8 @@ def evaluate_edge_holonomy(
 
     Every batch is scored by :func:`vfe3.train.evaluate` (the corpus protocol), and after it each layer's
     captured links give ``n_triangles`` sampled triangles per sequence. ``layers`` holds one row per layer with
-    the counts, :math:`\lVert e^{L}\rVert_F`, :math:`\operatorname{tr}e^{L}`, and a summary of each of
-    :data:`STATISTICS`. ``ce`` is the cross-entropy over the same batches.
+    the counts, :math:`\lVert e^{L}\rVert_F`, :math:`\operatorname{tr}e^{L}`, ``capped_fraction`` (module
+    docstring), and a summary of each of :data:`STATISTICS`. ``ce`` is the cross-entropy over the same batches.
     """
     from vfe3.cpu_linalg import batched_cpu_lu_guard
     from vfe3.train import evaluate as train_evaluate
@@ -348,6 +371,8 @@ def evaluate_edge_holonomy(
     generator = torch.Generator().manual_seed(int(seed))
     values: List[Dict[str, List[torch.Tensor]]] = [{name: [] for name in STATISTICS} for _ in range(n_layers)]
     sequences, without = [0] * n_layers, [0] * n_layers
+    capped: List[List[torch.Tensor]] = [[] for _ in range(n_layers)]         # per triangle, the share of capped edges
+    cap_read = [False] * n_layers                                            # curved mode under a cap
     link: List[Dict[str, float]] = [{} for _ in range(n_layers)]
     nats, targets = 0.0, 0
     started = time.perf_counter()
@@ -369,6 +394,7 @@ def evaluate_edge_holonomy(
                     links = records[layer]
                     link[layer] = {"link_fro_norm": float(torch.linalg.matrix_norm(links.F)),
                                    "link_trace": float(links.F.diagonal().sum())}
+                    cap_read[layer] = links.mode == "lowrank" and links.max_norm is not None
                     for s in range(links.B.shape[0]):
                         sequences[layer] += 1
                         i, j, k = sample_triangles(links.beta_bar[s], links.mask[s], n_triangles, generator)
@@ -381,8 +407,10 @@ def evaluate_edge_holonomy(
                             i.to(where), j.to(where), k.to(where), max_norm=links.max_norm)
                         stats = triangle_statistics(edge_loop(factors), links.F)   # (T,) each
                         stats["edge_part_norm"] = factors.part_norm
+                        stats["exponent_norm"] = factors.exponent_norm
                         for name in STATISTICS:
                             values[layer][name].append(stats[name].cpu())
+                        capped[layer].append(factors.capped.cpu())
     finally:
         if was_training:
             model.train()
@@ -392,16 +420,24 @@ def evaluate_edge_holonomy(
         columns = {name: (torch.cat(parts) if parts else torch.zeros(0, dtype=torch.float64))
                    for name, parts in values[layer].items()}
         finite = torch.stack([torch.isfinite(c) for c in columns.values()]).all(dim=0)   # (T,)
+        fraction = float(torch.cat(capped[layer]).mean()) if cap_read[layer] and capped[layer] else None
         row: Dict[str, Any] = {"layer": layer, "n_sequences": sequences[layer],
                                "sequences_without_triangles": without[layer],
                                "n_triangles": int(finite.numel()), "n_nonfinite": int((~finite).sum()),
+                               "capped_fraction": fraction,
                                **link[layer], **{name: _summary(columns[name]) for name in STATISTICS}}
         rows.append(row)
         if log is not None:
             loop, part = row["edge_loop_defect"], row["edge_part_norm"]
+            trace, logdet, exponent = row["trace_defect"], row["logdet_defect"], row["exponent_norm"]
             log(f"[h8] layer {layer}: edge-loop defect q50 {loop['q50']:.4e} q90 {loop['q90']:.4e} "
                 f"max {loop['max']:.4e} | class defect q50 {row['class_defect']['q50']:.4e} | "
                 f"edge part q50 {part['q50']:.4e} | {row['n_triangles']} triangles")
+            log(f"[h8] layer {layer}: trace defect rms {trace['rms']:.4e} max {trace['max']:.4e} | "
+                f"logdet defect rms {logdet['rms']:.4e} max {logdet['max']:.4e} | "
+                f"exponent norm q50 {exponent['q50']:.4e} q90 {exponent['q90']:.4e} | "
+                f"capped edges {'n/a' if fraction is None else format(fraction, '.1%')} | "
+                f"{row['n_nonfinite']} non-finite")
     first = operators[0]
     return {
         "mode": str(first.content_link_edges),

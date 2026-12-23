@@ -33,8 +33,10 @@ Suites
                                edge-link arms of ``RECEIVER_LINK_ARMS``.
 * ``"tier1_receiver_links"`` : 3-seed ``paper_arms`` base protocol for H5 (``minimal_agent``, the
                                derived receiver) and H8 (``edges_pure_gauge`` and
-                               ``edges_lowrank_cap3`` edge-dependent links), each paired with the
-                               ``evaluated`` reference; ``receiver_links_arms`` selects the arms.
+                               ``edges_lowrank_cap3`` edge-dependent links, and the rank-8 control
+                               ``edges_pure_gauge_r8`` that matches the curved arm's parameter count),
+                               each paired with the ``evaluated`` reference; ``receiver_links_arms``
+                               selects the arms.
 * ``"tier2_2512_controls"``  : Matched controls on the ``25.12`` (K=192, 8L, 120k) run:
                                ``2512_decode_constant`` (``decode_covariance="constant"``),
                                ``2512_chart_affine`` (``content_link_chart="affine"``), and
@@ -113,7 +115,8 @@ CONFIG: Dict[str, Any] = {
     "posthoc_max_windows": 512,          # posthoc_h6_h7: evenly spaced evaluation windows; None = the whole split
     "posthoc_h8_windows": 64,            # posthoc_h8: evenly spaced evaluation windows; None = the whole split
     "posthoc_h8_triangles": 256,         # posthoc_h8: sampled triangles per window and layer
-    "receiver_links_arms": ("minimal_agent", "edges_pure_gauge", "edges_lowrank_cap3"),  # tier1_receiver_links arms
+    "receiver_links_arms": ("minimal_agent", "edges_pure_gauge", "edges_lowrank_cap3",
+                            "edges_pure_gauge_r8"),                                      # tier1_receiver_links arms
 }
 
 TRAINING_SUITES: Tuple[str, ...] = (
@@ -140,6 +143,16 @@ RECEIVER_LINK_ARMS: Dict[str, Tuple[str, Dict[str, Any], str]] = {
         "H8: pure-gauge edge links (coboundary control)",
         {"content_link_edges": "pure_gauge"},
         "content_link_edges='pure_gauge' (G_ij = g_i e^L g_j^-1, rank content_link_edge_rank), amortized",
+    ),
+    # The parameter-matched control of edges_lowrank_cap3 (2026-12-23). At rank 4 the pure-gauge arm has a 512-parameter
+    # site basis where the curved arm has a 65,536-parameter receiver map, so it is 65,024 edge parameters per layer
+    # short of the curved arm, which beat it by 0.0206 nats. At rank 8 it has 132,096 per layer against 131,072.
+    "edges_pure_gauge_r8": (
+        "H8: pure-gauge edge links at rank 8 (coboundary control, parameter-matched to the curved arm)",
+        {"content_link_edges": "pure_gauge", "content_link_edge_rank": 8},
+        "content_link_edges='pure_gauge' at content_link_edge_rank=8 (G_ij = g_i e^L g_j^-1), amortized and uncapped "
+        "as edges_pure_gauge is: 132,096 edge parameters per layer (site basis 128x8, sender map 1024x128) against "
+        "131,072 for edges_lowrank_cap3 at rank 4, where edges_pure_gauge has 66,048",
     ),
     # Supersedes the slug "edges_lowrank" (2026-12-20): uncapped, seed 6 overflowed float32 twice (||B_j^T A_i|| = 54
     # in layer 0); capped at 30 on ||B_j^T A_i|| alone, the layer-0 links reached 1e13, the next routers saturated at
@@ -1615,16 +1628,25 @@ def render_summary_markdown(manifest: Mapping[str, Any]) -> str:
             "Per layer, over path-weighted strict triangles: the edge-loop defect `||Q_ijk - I||_F` "
             "(`Q_ijk = E_jk E_ik^-1 E_ij g_j`; the triangle holonomy is conjugate to `Q_ijk e^L`, and `Q_ijk = I` "
             "on the pure-gauge control), the class defect `||(Q_ijk - I) e^L||_F / ||e^L||_F`, and the edge "
-            "part `||E - I||_F`.",
+            "part `||E - I||_F`. The trace defect `tr((Q_ijk - I) e^L) / ||e^L||_F` and the log-det defect "
+            "`log|det Q_ijk|` are class functions, zero on every holonomy conjugate to `e^L`; they are signed, so "
+            "their root mean square is shown. The exponent norm is `max(||A_a B_b^T||_F, ||B_b^T A_a||_F)`, which the "
+            "cap bounds, taken before the cap in the curved mode, and `Capped edges` is the share of sampled edges "
+            "above the cap (`--` without a cap and on the pure-gauge control).",
             "",
             "| Checkpoint | Mode | Cap | Layer | Triangles | Loop defect q50 | Loop defect q90 | "
-            "Class defect q50 | Edge part q50 |",
-            "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+            "Class defect q50 | Edge part q50 | Trace defect rms | Log-det defect rms | Exponent norm q50 | "
+            "Capped edges | Non-finite |",
+            "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
         ])
 
         def _sci(stat: Any, key: str) -> str:
             val = _finite_float(stat.get(key)) if isinstance(stat, Mapping) else None
             return f"{val:.3e}" if val is not None else "--"
+
+        def _share(value: Any) -> str:
+            val = _finite_float(value)
+            return f"{val:.1%}" if val is not None else "--"
 
         skipped: List[str] = []
         for rec in h8["reports"]:
@@ -1638,7 +1660,9 @@ def render_summary_markdown(manifest: Mapping[str, Any]) -> str:
                     f"{f'{cap:g}' if cap is not None else '--'} | {row.get('layer', '')} | "
                     f"{row.get('n_triangles', '')} | {_sci(row.get('edge_loop_defect'), 'q50')} | "
                     f"{_sci(row.get('edge_loop_defect'), 'q90')} | {_sci(row.get('class_defect'), 'q50')} | "
-                    f"{_sci(row.get('edge_part_norm'), 'q50')} |"
+                    f"{_sci(row.get('edge_part_norm'), 'q50')} | {_sci(row.get('trace_defect'), 'rms')} | "
+                    f"{_sci(row.get('logdet_defect'), 'rms')} | {_sci(row.get('exponent_norm'), 'q50')} | "
+                    f"{_share(row.get('capped_fraction'))} | {row.get('n_nonfinite', '--')} |"
                 )
         lines.append("")
         if skipped:
