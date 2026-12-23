@@ -223,7 +223,7 @@ def test_all_training_suites_build_and_validate_configs() -> None:
 
     # 5. tier1_receiver_links
     rl_specs = ce.build_suite_specs("tier1_receiver_links", compute_counts=False)
-    assert len(rl_specs) == 5
+    assert len(rl_specs) == 6
 
     # 6. all
     all_specs = ce.build_suite_specs("all", compute_counts=False)
@@ -242,7 +242,7 @@ def test_dry_run_mode_validates_all_suites_without_training(tmp_path: Path) -> N
     )
     assert result["dry_run"] is True
     assert result["suite"] == "all"
-    assert result["n_specs"] == 24
+    assert result["n_specs"] == 25
     assert not (tmp_path / "local").exists()
 
     ph_result = ce.run_suite(
@@ -273,7 +273,7 @@ def test_receiver_links_suite_changes_one_setting_per_arm() -> None:
     specs = ce.build_suite_specs("tier1_receiver_links", compute_counts=True)
     by_slug = {s.arm_slug: s for s in specs}
     assert list(by_slug) == ["evaluated", "minimal_agent", "edges_pure_gauge", "edges_lowrank_cap3",
-                             "edges_pure_gauge_r8"]
+                             "edges_pure_gauge_r8", "edges_lowrank_cap1"]
     evaluated = by_slug["evaluated"]
     assert evaluated.reference_slug is None
     assert (evaluated.cfg.predictive_readout, evaluated.cfg.content_link_edges) == ("kernel", "off")
@@ -302,6 +302,17 @@ def test_receiver_links_suite_changes_one_setting_per_arm() -> None:
                                          ce.run_label("edges_pure_gauge_r8", s, d))
         assert not ce._matches_label_dir(f"34.10_{ce.run_label('edges_pure_gauge_r8', s, d)}",
                                          ce.run_label("edges_pure_gauge", s, d))
+    # The cap-1 arm is the curved arm with its cap lowered from 3 to 1: the same links and parameter count, in
+    # run folders of its own. At cap 3 every trained edge sat at the cap, so the cap sets the size of the curvature.
+    cap1 = by_slug["edges_lowrank_cap1"]
+    assert (cap1.cfg.content_link_edges, cap1.cfg.content_link_edge_max_norm) == ("lowrank", 1.0)
+    assert cap1.cfg.content_link_edge_rank == 4
+    assert cap1.params == by_slug["edges_lowrank_cap3"].params
+    for s, d in cap1.seeds:
+        assert not ce._matches_label_dir(f"33.74_{ce.run_label('edges_lowrank_cap3', s, d)}",
+                                         ce.run_label("edges_lowrank_cap1", s, d))
+        assert not ce._matches_label_dir(f"34.00_{ce.run_label('edges_lowrank_cap1', s, d)}",
+                                         ce.run_label("edges_lowrank_cap3", s, d))
     # The superseded slug is gone, and the new labels match none of its Drive run folders, so the suite neither skips
     # the new arm as completed nor resumes it from the old checkpoints.
     assert "edges_lowrank" not in ce.RECEIVER_LINK_ARMS

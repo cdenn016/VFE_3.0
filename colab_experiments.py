@@ -33,10 +33,10 @@ Suites
                                edge-link arms of ``RECEIVER_LINK_ARMS``.
 * ``"tier1_receiver_links"`` : 3-seed ``paper_arms`` base protocol for H5 (``minimal_agent``, the
                                derived receiver) and H8 (``edges_pure_gauge`` and
-                               ``edges_lowrank_cap3`` edge-dependent links, and the rank-8 control
-                               ``edges_pure_gauge_r8`` that matches the curved arm's parameter count),
-                               each paired with the ``evaluated`` reference; ``receiver_links_arms``
-                               selects the arms.
+                               ``edges_lowrank_cap3`` edge-dependent links, the rank-8 control
+                               ``edges_pure_gauge_r8`` that matches the curved arm's parameter count,
+                               and the curved arm at a second cap, ``edges_lowrank_cap1``), each paired
+                               with the ``evaluated`` reference; ``receiver_links_arms`` selects the arms.
 * ``"tier2_2512_controls"``  : Matched controls on the ``25.12`` (K=192, 8L, 120k) run:
                                ``2512_decode_constant`` (``decode_covariance="constant"``),
                                ``2512_chart_affine`` (``content_link_chart="affine"``), and
@@ -116,7 +116,7 @@ CONFIG: Dict[str, Any] = {
     "posthoc_h8_windows": 64,            # posthoc_h8: evenly spaced evaluation windows; None = the whole split
     "posthoc_h8_triangles": 256,         # posthoc_h8: sampled triangles per window and layer
     "receiver_links_arms": ("minimal_agent", "edges_pure_gauge", "edges_lowrank_cap3",
-                            "edges_pure_gauge_r8"),                                      # tier1_receiver_links arms
+                            "edges_pure_gauge_r8", "edges_lowrank_cap1"),                # tier1_receiver_links arms
 }
 
 TRAINING_SUITES: Tuple[str, ...] = (
@@ -164,6 +164,16 @@ RECEIVER_LINK_ARMS: Dict[str, Tuple[str, Dict[str, Any], str]] = {
         "content_link_edges='lowrank' (G_ij = g_i e^L exp(c_ij A_i B_j^T), rank content_link_edge_rank), amortized, "
         "content_link_edge_max_norm=3 (c_ij = min(1, 3/max(||A_i B_j^T||, ||B_j^T A_i||)), so every link has "
         "||E_ij||_2 <= e^3, near the link sizes edges_pure_gauge reached unconstrained); EXPENSIVE",
+    ),
+    # A second cap for the curved arm (2026-12-23). At cap 3 every sampled edge of the three trained seeds is capped,
+    # with exponent norms 74 to 95 times the cap at the median, so each link exponent has norm exactly 3 and the cap,
+    # not training, sets the size of the edge-loop defect. A second cap reads the gain against that size.
+    "edges_lowrank_cap1": (
+        "H8: curved low-rank edge links, link exponent capped at 1 (||E|| <= e)",
+        {"content_link_edges": "lowrank", "content_link_edge_max_norm": 1.0},
+        "content_link_edges='lowrank' as edges_lowrank_cap3 with content_link_edge_max_norm=1 (c_ij = min(1, "
+        "1/max(||A_i B_j^T||, ||B_j^T A_i||)), so every link has ||E_ij||_2 <= e); the parameter count of "
+        "edges_lowrank_cap3; EXPENSIVE",
     ),
     "edges_lowrank_latent": (
         "H8: curved low-rank edge links with per-context receiver factors (uncapped)",
