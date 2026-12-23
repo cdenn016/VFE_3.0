@@ -223,7 +223,7 @@ def test_all_training_suites_build_and_validate_configs() -> None:
 
     # 5. tier1_receiver_links
     rl_specs = ce.build_suite_specs("tier1_receiver_links", compute_counts=False)
-    assert len(rl_specs) == 4
+    assert len(rl_specs) == 5
 
     # 6. all
     all_specs = ce.build_suite_specs("all", compute_counts=False)
@@ -242,7 +242,7 @@ def test_dry_run_mode_validates_all_suites_without_training(tmp_path: Path) -> N
     )
     assert result["dry_run"] is True
     assert result["suite"] == "all"
-    assert result["n_specs"] == 23
+    assert result["n_specs"] == 24
     assert not (tmp_path / "local").exists()
 
     ph_result = ce.run_suite(
@@ -272,7 +272,8 @@ def test_dry_run_mode_validates_all_suites_without_training(tmp_path: Path) -> N
 def test_receiver_links_suite_changes_one_setting_per_arm() -> None:
     specs = ce.build_suite_specs("tier1_receiver_links", compute_counts=True)
     by_slug = {s.arm_slug: s for s in specs}
-    assert list(by_slug) == ["evaluated", "minimal_agent", "edges_pure_gauge", "edges_lowrank_cap3"]
+    assert list(by_slug) == ["evaluated", "minimal_agent", "edges_pure_gauge", "edges_lowrank_cap3",
+                             "edges_pure_gauge_r8"]
     evaluated = by_slug["evaluated"]
     assert evaluated.reference_slug is None
     assert (evaluated.cfg.predictive_readout, evaluated.cfg.content_link_edges) == ("kernel", "off")
@@ -284,6 +285,23 @@ def test_receiver_links_suite_changes_one_setting_per_arm() -> None:
     assert by_slug["edges_lowrank_cap3"].cfg.content_link_edge_max_norm == 3.0
     assert by_slug["edges_pure_gauge"].cfg.content_link_edge_max_norm is None
     assert evaluated.cfg.content_link_edge_max_norm is None
+    # The rank-8 control is the pure-gauge arm with twice the rank and no cap. Its edge parameters match the curved
+    # arm's to 1,024 per layer (the 128 x 8 site basis); the rank-4 control is 65,024 per layer short of the curved arm.
+    r8 = by_slug["edges_pure_gauge_r8"]
+    assert (r8.cfg.content_link_edges, r8.cfg.content_link_edge_rank) == ("pure_gauge", 8)
+    assert r8.cfg.content_link_edge_max_norm is None
+    assert by_slug["edges_pure_gauge"].cfg.content_link_edge_rank == 4
+    assert by_slug["edges_lowrank_cap3"].cfg.content_link_edge_rank == 4
+    context = {slug: spec.params["context_processing"] for slug, spec in by_slug.items()}
+    assert context["edges_pure_gauge_r8"] - context["edges_lowrank_cap3"] == 6 * 1_024
+    assert context["edges_lowrank_cap3"] - context["edges_pure_gauge"] == 6 * 65_024
+    assert r8.params["per_type_tables"] == evaluated.params["per_type_tables"]
+    # The two controls keep separate run folders: neither label matches the other's.
+    for s, d in r8.seeds:
+        assert not ce._matches_label_dir(f"34.42_{ce.run_label('edges_pure_gauge', s, d)}",
+                                         ce.run_label("edges_pure_gauge_r8", s, d))
+        assert not ce._matches_label_dir(f"34.10_{ce.run_label('edges_pure_gauge_r8', s, d)}",
+                                         ce.run_label("edges_pure_gauge", s, d))
     # The superseded slug is gone, and the new labels match none of its Drive run folders, so the suite neither skips
     # the new arm as completed nor resumes it from the old checkpoints.
     assert "edges_lowrank" not in ce.RECEIVER_LINK_ARMS
@@ -375,6 +393,8 @@ def test_posthoc_h8_suite_dispatch(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     runs: dict[str, Path] = {}
     for slug, name, edges in (
         ("edges_pure_gauge", "34.40_edges_pure_gauge_s6_d3", {"content_link_edges": "pure_gauge"}),
+        ("edges_pure_gauge_r8", "34.10_edges_pure_gauge_r8_s6_d3",
+         {"content_link_edges": "pure_gauge", "content_link_edge_rank": 8}),
         ("edges_lowrank_cap3", "35.00_edges_lowrank_cap3_s6_d3",
          {"content_link_edges": "lowrank", "content_link_edge_max_norm": 3.0}),
         ("evaluated", "35.06_evaluated_s6_d3", {"content_link_edges": "off"}),
@@ -396,9 +416,12 @@ def test_posthoc_h8_suite_dispatch(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         curved = "lowrank" in name
         stat = {"mean": 0.7 if curved else 2e-13, "rms": 0.8, "q10": 0.1, "q50": 0.6 if curved else 1e-13,
                 "q90": 1.4, "max": 2.0}
+        signed = {"mean": 0.01, "rms": 0.25 if curved else 3e-16, "q10": -0.3, "q50": 0.0, "q90": 0.3, "max": 0.9}
         out = {"mode": "lowrank" if curved else "pure_gauge", "max_norm": 3.0 if "cap3" in name else None,
-               "layers": [{"layer": 0, "n_triangles": 8, "edge_loop_defect": stat, "class_defect": stat,
-                           "edge_part_norm": stat}]}
+               "layers": [{"layer": 0, "n_triangles": 8, "n_nonfinite": 0, "edge_loop_defect": stat,
+                           "class_defect": stat, "edge_part_norm": stat, "trace_defect": signed,
+                           "logdet_defect": signed, "exponent_norm": {**stat, "q50": 4.5},
+                           "capped_fraction": 0.875 if "cap3" in name else None}]}
         Path(out_path).write_text(json.dumps(out), encoding="utf-8")
         return out
 
@@ -410,18 +433,26 @@ def test_posthoc_h8_suite_dispatch(tmp_path: Path, monkeypatch: pytest.MonkeyPat
 
     # Auto-discovery scores the edge-link arms of RECEIVER_LINK_ARMS only: not the reference, not the old slug.
     result = ce.run_suite({**base, "dry_run": False})
-    assert [c[0] for c in calls] == [runs["edges_lowrank_cap3"].name, runs["edges_pure_gauge"].name]
+    scored = [runs[slug].name for slug in ("edges_lowrank_cap3", "edges_pure_gauge", "edges_pure_gauge_r8")]
+    assert [c[0] for c in calls] == scored
     assert calls[0][1:] == ("validation", 256, 64, 256, 64)
     reports = {r["run_name"]: r for r in result["reports"]}
-    assert set(reports) == {runs["edges_lowrank_cap3"].name, runs["edges_pure_gauge"].name}
+    assert set(reports) == set(scored)
     assert reports[runs["edges_lowrank_cap3"].name]["mode"] == "lowrank"
     assert reports[runs["edges_lowrank_cap3"].name]["layers"][0]["edge_loop_defect"]["q50"] == 0.6
     assert (drive_root / "posthoc_h8" / "35.00_edges_lowrank_cap3_s6_d3_edge_holonomy_validation.json").is_file()
     manifest = json.loads((drive_root / "colab_manifest.json").read_text(encoding="utf-8"))
-    assert len(manifest["posthoc_h8"]["reports"]) == 2
+    assert len(manifest["posthoc_h8"]["reports"]) == 3
     summary = (drive_root / "colab_summary.md").read_text(encoding="utf-8")
     assert "Post-Hoc H8" in summary
-    assert "35.00_edges_lowrank_cap3_s6_d3" in summary and "34.40_edges_pure_gauge_s6_d3" in summary
+    assert all(name in summary for name in scored)
+    # The class functions, the exponent norm the cap bounds and the share of capped edges have their own columns.
+    for column in ("Trace defect rms", "Log-det defect rms", "Exponent norm q50", "Capped edges", "Non-finite"):
+        assert column in summary, column
+    rows = {name: next(line for line in summary.splitlines() if line.startswith(f"| `{name}`")) for name in scored}
+    curved_row = rows[runs["edges_lowrank_cap3"].name]
+    assert curved_row.endswith("| 2.500e-01 | 2.500e-01 | 4.500e+00 | 87.5% | 0 |")
+    assert rows[runs["edges_pure_gauge"].name].endswith("| 3.000e-16 | 3.000e-16 | 4.500e+00 | -- | 0 |")
 
     # An explicit list is scored as given; a run without edge links is recorded, not raised.
     calls.clear()

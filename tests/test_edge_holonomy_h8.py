@@ -241,6 +241,32 @@ def test_the_capped_links_are_those_of_the_models_dense_oracle(mode: str) -> Non
     assert torch.allclose(eh.triangle_holonomy(factors, F), oracle, rtol=1e-9, atol=1e-9)
 
 
+@pytest.mark.parametrize("mode", MODES)
+def test_the_exponent_norm_is_the_norm_the_cap_bounds(mode: str) -> None:
+    r""":math:`n_{ab} = \max(\lVert A_aB_b^\top\rVert_F, \lVert B_b^\top A_a\rVert_F)`, averaged over the three edges."""
+    A, B, _ = _factors(mode, n=6, seed=12)
+    i, j, k = _strict_triples(B.shape[0])
+
+    def norm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:              # (T,) n_ab from the dense exponent
+        Aa = A[a] if mode == "lowrank" else A.expand(a.numel(), K, R)
+        Bt = B[b].transpose(-1, -2)
+        return torch.maximum(torch.linalg.matrix_norm(Aa @ Bt), torch.linalg.matrix_norm(Bt @ Aa))
+
+    edges = torch.stack([norm(j, k), norm(i, k), norm(i, j)])                # (3, T)
+    free = eh.triangle_factors(mode, A, B, i, j, k)
+    assert torch.allclose(free.exponent_norm, edges.mean(dim=0), rtol=1e-12, atol=1e-12)
+    assert torch.equal(free.capped, torch.zeros_like(free.capped))           # no cap: no edge is scaled
+    ordered = edges.flatten().sort().values
+    cap = float(0.5 * (ordered[ordered.numel() // 2 - 1] + ordered[ordered.numel() // 2]))   # between two norms
+    capped = eh.triangle_factors(mode, A, B, i, j, k, max_norm=cap)
+    assert torch.allclose(capped.exponent_norm, edges.mean(dim=0), rtol=1e-12, atol=1e-12)   # the uncapped norm
+    if mode == "lowrank":
+        assert torch.allclose(capped.capped, (edges > cap).to(torch.float64).mean(dim=0), rtol=0, atol=1e-12)
+        assert 0.0 < float(capped.capped.mean()) < 1.0
+    else:                                                                    # pure gauge: the context caps its factors
+        assert torch.equal(capped.capped, torch.zeros_like(capped.capped))
+
+
 def test_an_unknown_mode_is_refused() -> None:
     A, B, _ = _factors("lowrank")
     i, j, k = _strict_triples(B.shape[0])
@@ -360,6 +386,34 @@ def test_the_control_has_no_edge_loop_and_the_curved_model_has_one() -> None:
         assert row["class_defect"]["q50"] > 1e-4
 
 
+def test_the_report_counts_the_edges_the_cap_scales() -> None:
+    loader = lambda: DataLoader(_windows(), batch_size=2, shuffle=False)
+    lines: list = []
+    lowrank = lambda cap: _model(_cfg(content_link_edges="lowrank", content_link_edge_max_norm=cap))
+    tight = eh.evaluate_edge_holonomy(lowrank(1e-3), loader(), n_triangles=16, log=lines.append)
+    loose = eh.evaluate_edge_holonomy(lowrank(1e6), loader(), n_triangles=16)
+    free = eh.evaluate_edge_holonomy(lowrank(None), loader(), n_triangles=16)
+    control = eh.evaluate_edge_holonomy(
+        _model(_cfg(content_link_edges="pure_gauge", content_link_edge_max_norm=1e-3)), loader(), n_triangles=16)
+    for row in tight["layers"]:
+        assert row["capped_fraction"] == 1.0                                 # every exponent exceeds 1e-3
+        assert row["exponent_norm"]["q10"] > 1e-3                            # reported before the cap
+    for row in loose["layers"]:
+        assert row["capped_fraction"] == 0.0
+    for report in (free, control):                                           # no cap, or factors capped in the context
+        assert all(row["capped_fraction"] is None for row in report["layers"])
+    for row in control["layers"]:
+        assert row["exponent_norm"]["max"] <= 1e-3 * (1.0 + 1e-9)            # the capped factors the forward used
+    for report in (tight, loose, free, control):
+        assert {"exponent_norm", "capped_fraction"} <= set(report["definitions"])
+    # Each layer logs a second line with the class functions, the exponent norm and the share of capped edges.
+    for layer in (0, 1):
+        second = [line for line in lines if line.startswith(f"[h8] layer {layer}: trace defect rms")]
+        assert len(second) == 1, lines
+        assert "logdet defect rms" in second[0] and "exponent norm q50" in second[0]
+        assert "capped edges 100.0%" in second[0] and "0 non-finite" in second[0]
+
+
 def test_the_evaluation_is_reproducible_under_its_seed() -> None:
     model = _model(_cfg(content_link_edges="lowrank"))
     run = lambda seed: eh.evaluate_edge_holonomy(model, DataLoader(_windows(), batch_size=2), n_triangles=16, seed=seed)
@@ -375,7 +429,7 @@ def test_a_curved_model_with_a_zero_sender_map_is_exactly_flat() -> None:
             op.edge_sender_map.zero_()                                       # its initialization: B = 0
     report = eh.evaluate_edge_holonomy(model, DataLoader(_windows(), batch_size=2), n_triangles=16)
     for row in report["layers"]:
-        for name in ("edge_loop_defect", "class_defect", "logdet_defect", "edge_part_norm"):
+        for name in ("edge_loop_defect", "class_defect", "logdet_defect", "edge_part_norm", "exponent_norm"):
             assert row[name]["max"] == 0.0, name
 
 
@@ -428,3 +482,5 @@ def test_run_checkpoint_edge_holonomy_writes_its_report(tmp_path: Path) -> None:
     assert saved["protocol"]["n_scored_windows"] == saved["layers"][0]["n_sequences"]
     assert saved["protocol"]["n_scored_windows"] == saved["protocol"]["n_windows"] - 1   # the padded tail is left out
     assert saved["layers"][0]["edge_loop_defect"]["q50"] > 0.0
+    assert saved["layers"][0]["exponent_norm"]["q50"] > 0.0
+    assert 0.0 <= saved["layers"][0]["capped_fraction"] <= 1.0              # the run is capped at 3
