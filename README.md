@@ -1307,6 +1307,19 @@ validation characters and 1,279,334 against 1,276,399 test characters: raw again
 `<unk>`-masked words, merged against spaced markers, blank rows dropped against kept), so they
 do not compare across the two tokenizations of this corpus.
 
+`build_wiki_cl100k_cache.py` builds the `cl100k_base` Wikipedia caches (`wiki-en`, `wiki-ja`,
+and `wiki-ar`, vocabulary 100,277) from the pinned Hugging Face `wikimedia/wikipedia` Parquet
+dump (`20231101.en`, `20231101.ja`, and `20231101.ar` at revision `b04c8d1c`). It streams shards
+in order, strips each article text and drops empty rows, deduplicates by article id, assigns
+articles deterministically to disjoint `train`, `validation`, and `test` splits (by default 0.5%
+each to validation and test using `SPLIT_SEED`, `VAL_PERMILLE`, and `TEST_PERMILLE`), joins each
+split's accepted articles with `"\n\n"`, and encodes with tiktoken's `cl100k_base`
+`encode_ordinary`. By default (`TARGET_TOKENS`), each split stops at the first article reaching
+125,000,000 training, 500,000 validation, and 500,000 test tokens, so only the first shard or
+two download. Ids are written as int32 (`TOKEN_DTYPE`) alongside `.meta.json` and
+`.provenance.json` manifests, and existing `.pt` or `.bin` caches are refused before downloading
+unless `FORCE = True`.
+
 ### Click-to-run workflow
 
 Entrypoints do not parse command-line configuration. Edit the configuration dictionary
@@ -1334,7 +1347,7 @@ The launcher checks CUDA availability, so the wrong interpreter can select CPU.
 | [`edge_holonomy_analysis.py`](edge_holonomy_analysis.py) | Triangle holonomy of the edge-dependent links of trained `content_link_edges` runs, with no training: per layer, the Frobenius defect of the edge loop $Q_{ijk}=E_{jk}E_{ik}^{-1}E_{ij}g_j$, which is the identity on the `"pure_gauge"` control (`vfe3/posthoc/edge_holonomy.py`). |
 | [`make_figures.py`](make_figures.py) | Regenerates eligible figures from a saved run. |
 | [`average_checkpoints.py`](average_checkpoints.py) | Scores the uniform average of two or more checkpoints of one run (for example `best_model.pt` and `final_model.pt`) on its validation and test streams under the run's protocol; writes `<run>/averaged_eval.json`, which names each input's step (`best_step` and `evaluated_step` of `summary.json` for `best_model.pt` and `final_model.pt`) and lists groups of bitwise-identical inputs, with a warning for each. |
-| [`build_wikitext103_word_cache.py`](build_wikitext103_word_cache.py), [`build_wikitext103_gpt2_cache.py`](build_wikitext103_gpt2_cache.py) | Corpus cache builders; see [Installation and data](#installation-and-data). |
+| [`build_wikitext103_word_cache.py`](build_wikitext103_word_cache.py), [`build_wikitext103_gpt2_cache.py`](build_wikitext103_gpt2_cache.py), [`build_wiki_cl100k_cache.py`](build_wiki_cl100k_cache.py) | Corpus cache builders; see [Installation and data](#installation-and-data). |
 
 Weight averaging during training is opt-in: `weight_ema_decay` (None by default) keeps an
 exponential moving average of the trainable weights from `weight_ema_start_frac` of
