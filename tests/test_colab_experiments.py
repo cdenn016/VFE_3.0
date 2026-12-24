@@ -684,6 +684,9 @@ def test_colab_notebook_valid_nbformat4_and_python_syntax() -> None:
     assert "cdenn016/VFE_3.0" in full_text
     assert "build_wikitext103_gpt2_cache" in full_text
     assert "build_wikitext103_word_cache" in full_text
+    assert "build_wiki_cl100k_cache" in full_text
+    assert "BUILD_WIKI_EN" in full_text
+    assert "BUILD_WIKI_JA" in full_text
     assert "wikitext-103-word-eos" in full_text
     assert "colab_experiments.py" in full_text
     assert "colab_summary.md" in full_text
