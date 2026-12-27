@@ -19,7 +19,7 @@ the content that is heard pass through separate learned interfaces, one set per 
 The routing weights are each receiver's distribution over whom to hear, computed from a
 Gaussian divergence between the receiver's query law and each sender's key law under a
 causal prior over sources. Under a declared binary compatibility record these weights are
-the exact posterior of the source label (v2 manuscript, Theorem `thm:probabilistic_status`),
+the exact posterior of the source label (supplement, Proposition `thm:probabilistic_status`),
 as they would be for any nonnegative routing cost, so this posterior reading does not by
 itself distinguish the model from a conventional softmax router; what distinguishes it is
 the cost, a Gaussian divergence between belief laws. Within one attention step on
@@ -189,8 +189,8 @@ D_{ij}^{(h)}=D_{\mathrm{KL}}(Q_{i,h}\Vert K_{j,h}).
 $$
 
 Setting `relational_routing="noisy_query"` (predictive route only) replaces this cost by the
-noisy-query cost of the remark `rem:noisy_query` in the v2 supplement
-(`GL(K)_supplementary_v2.tex`). Writing $Q_{i,h}=\mathcal N(a_i,V_{Q,i})$ and
+noisy-query cost of the remark `rem:noisy_query` in the manuscript supplement
+(`attention_private_frames_supplement.tex`). Writing $Q_{i,h}=\mathcal N(a_i,V_{Q,i})$ and
 $K_{j,h}=\mathcal N(b_j,V_{K,j})$ as above, with $W_{ij}=V_{Q,i}+V_{K,j}$,
 
 $$
@@ -333,7 +333,7 @@ rotary-position policies can give comparison and content distinct realized frame
 Under `predictive_covariance="passthrough"`, `predictive_content` leaves covariance
 unchanged **within this attention step**. Under `predictive_covariance="moment_matched"`
 it replaces the covariance by the exact moment-matched covariance of the predictive
-kernel (Theorem `thm:probabilistic_status` (2) of the v2 manuscript): source covariances
+kernel (Proposition `thm:probabilistic_status` (2) of the supplement): source covariances
 pushed through the head maps, cross-head terms, the between-source spread, the residual
 persistence term, and the prior-anchored floor $f\Sigma_{p,i}$, with $f$ =
 `predictive_covariance_floor` and $\Sigma_{p,i}$ the token's local prior covariance (the layer
@@ -403,8 +403,8 @@ $$
 
 so each head keeps the oblique component of the source that no other head reads, and one
 group element $e^{L}\in\mathrm{GL}^+(K)$ transports the routed components into the
-receiver: the shared-generator link $\Theta_{ij}=U_ie^{L}U_j^{-1}$ of the v2 manuscript
-(Theorem `thm:routed_transport`). The affine chart is the standard value/output path, and
+receiver: the shared-generator link $\Theta_{ij}=U_ie^{L}U_j^{-1}$ of the manuscript
+(Proposition `prop:routed_transport`). The affine chart is the standard value/output path, and
 stored $O=0$ means zero content there but the head-routed flat transport in the other two
 charts. The non-affine charts invert $T$ in float64. The first-order chart needs no matrix
 function, and the exponential chart evaluates the product form $e^{L}T^{-1}$ with one $K\times K$
@@ -905,7 +905,7 @@ freezes incoming source and routing values for an inference episode, and updates
 receiver mean and covariance against a frozen receiver energy. Multiple E-steps reuse
 this episode context. Sources and routing retain their outer gradient graph. This
 objective differs from predictive content aggregation. The derivations are in Section
-`sec:receiver_inference` of `Research/manuscripts/Attention/GL(K)_supplementary_v2.tex`.
+`sec:receiver_inference` of `Research/manuscripts/Attention/attention_private_frames_supplement.tex`.
 
 The receiver law is the channel likelihood: it scores the receiver's partial law
 $P_h\xi_i$ against each sender's $d$-dimensional message $T_h\xi_j$ as an expected
@@ -1622,21 +1622,22 @@ requested it, and the driver lists such a scope under `failed_figure_scopes`. So
 
 ## Theory and manuscripts
 
-This README follows `Attention/GL(K)_attention_v2.tex`. The current manuscript sources are
+This README follows `Attention/attention_private_frames.tex`. The current manuscript sources are
 maintained outside this checkout in the author's `Research/manuscripts/` directory, at these
 paths relative to it:
 
 | Document | Scope |
 |---|---|
-| `Attention/GL(K)_attention_v2.tex` | Principal/associated bundles, comparison interfaces, matrix links, token priors, predictive composition, and transformer correspondence. |
-| `Attention/GL(K)_supplementary_v2.tex` | Supporting probabilistic, covariance, nonlinear-closure, and causal-prediction results, the noisy-query routing remark `rem:noisy_query`, and receiver inference over the same channels (Section `sec:receiver_inference`): the channel-likelihood receiver energy, its exact minimizer and the updates of `attention_mode="projected_gradient"`. |
+| `Attention/attention_private_frames.tex` | Agents with private frames and partial channels, the exact receiver, source posterior and Gibbs weights, links and holonomy, the reduction to transformer attention, the perceptron as a culture that the agents share, the normal form, the two charts and the balance laws, message passing on graphs, and the language-model experiments. |
+| `Attention/attention_private_frames_supplement.tex` | Proofs and secondary results, routed transport in full, the probabilistic, covariance, nonlinear-closure and causal-prediction results, the noisy-query routing remark `rem:noisy_query`, receiver inference over the same channels (Section `sec:receiver_inference`: the channel-likelihood receiver energy, its exact minimizer and the updates of `attention_mode="projected_gradient"`), and the experimental methods and records. |
 | `Attention/edge_latent_links.tex` | Edge-dependent links (curved and pure-gauge modes), their message and covariance, latent receiver factors, and the loop prior. |
 | `Attention/minimal_agent_model.tex` | The minimal agent model: tied key and content with an exact Bayesian receiver (`predictive_readout="minimal_agent"`, and the prototype-agent block MLP). |
 | `Attention/cue_result_memory.tex` | The cue/result generative memory: exact conditioning of a switching linear-Gaussian bank in place of the block MLP (`block_mlp_mode="cue_result_memory"`). |
 | `Attention/dynamic_links.tex` | Latent link generators on a depth-by-token lattice and their variational free energy; theory beyond the implemented shared-generator chart. |
 | `PIFB2.tex` | Broader contextual bundle/variational framework; not an implemented multiscale language-model specification. |
 
-The current v2 set is maintained in that external manuscript directory. The
+The current set is maintained in that external manuscript directory, and the earlier
+manuscripts are in its `Attention/archive/` folder. The
 formulas and implementation map above describe the architecture without depending
 on older manuscript copies.
 
