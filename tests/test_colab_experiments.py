@@ -225,9 +225,14 @@ def test_all_training_suites_build_and_validate_configs() -> None:
     rl_specs = ce.build_suite_specs("tier1_receiver_links", compute_counts=False)
     assert len(rl_specs) == 6
 
-    # 6. all
+    # 6. tier1_deconfound
+    dc_specs = ce.build_suite_specs("tier1_deconfound", compute_counts=False)
+    assert len(dc_specs) == 4
+
+    # 7. all
     all_specs = ce.build_suite_specs("all", compute_counts=False)
-    assert len(all_specs) == len(ng_specs) + len(rest_specs) + 8 + len(rl_specs) + len(t2_specs)
+    assert len(all_specs) == (len(ng_specs) + len(rest_specs) + 8 + len(rl_specs) + len(dc_specs)
+                              + len(t2_specs))
 
 
 def test_dry_run_mode_validates_all_suites_without_training(tmp_path: Path) -> None:
@@ -242,7 +247,7 @@ def test_dry_run_mode_validates_all_suites_without_training(tmp_path: Path) -> N
     )
     assert result["dry_run"] is True
     assert result["suite"] == "all"
-    assert result["n_specs"] == 25
+    assert result["n_specs"] == 29                                # 25 + the four tier1_deconfound arms
     assert not (tmp_path / "local").exists()
 
     ph_result = ce.run_suite(
@@ -387,6 +392,10 @@ def test_posthoc_h6_h7_suite_dispatch(tmp_path: Path, monkeypatch: pytest.Monkey
     assert reports["35.06_evaluated_s6_d3"]["top_k"]["1"]["delta_ce"] == 0.4
     assert "minimal_agent" in reports["36.00_minimal_agent_s6_d3"]["not_applicable"]
     assert (drive_root / "posthoc_h6_h7" / "35.06_evaluated_s6_d3_head_routing_validation.json").is_file()
+    summary_md = (drive_root / "colab_summary.md").read_text(encoding="utf-8")
+    assert "## Post-Hoc H6/H7 Routing Interventions" in summary_md
+    assert "| `35.06_evaluated_s6_d3` | `validation` | 3.5500 | +0.4000 | -- |" in summary_md
+    assert "`36.00_minimal_agent_s6_d3`: not applicable (predictive_readout='minimal_agent')" in summary_md
 
 
 def test_posthoc_h8_suite_dispatch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -585,6 +594,55 @@ def test_drive_sync_and_periodic_checkpoint_syncer(tmp_path: Path) -> None:
     assert synced.is_dir()
     assert ce.is_run_completed(synced)
     assert not (drive_arm / f"_in_progress_{label}").exists()
+
+
+def test_tier1_deconfound_arms_differ_from_the_base_in_their_declared_overrides_only() -> None:
+    from dataclasses import asdict
+
+    base = asdict(ce.load_k128_base_cfg())
+    cadence = {"checkpoint_interval"}                              # _apply_checkpoint_cadence, as in every suite
+    specs = {s.arm_slug: s for s in ce.build_suite_specs("tier1_deconfound", compute_counts=False)}
+    assert set(specs) == set(ce.DECONFOUND_ARMS)
+    for slug, spec in specs.items():
+        changed = {k for k, v in asdict(spec.cfg).items() if base.get(k) != v} - cadence
+        assert changed == set(ce.DECONFOUND_ARMS[slug][1]), slug
+        assert spec.suite == "tier1_deconfound" and spec.kind == "vfe" and len(spec.seeds) == 3
+    assert specs["mean_distance_row_min"].reference_slug == "evaluated_row_min"
+    assert specs["block_family_adamw"].reference_slug == "evaluated_adamw"
+    assert specs["evaluated_row_min"].reference_slug is None and specs["evaluated_adamw"].reference_slug is None
+
+    with_decoder = {s.arm_slug: s.cfg for s in ce.build_suite_specs(
+        "tier1_deconfound", {**ce.CONFIG, "deconfound_h3_decode_covariance": "constant"}, compute_counts=False)}
+    assert {s for s, c in with_decoder.items() if c.decode_covariance == "constant"} == set(ce._H3_DECONFOUND_ARMS)
+
+    only_h4 = ce.build_suite_specs("tier1_deconfound", {**ce.CONFIG, "deconfound_arms": ("block_family_adamw",)})
+    assert [s.reference_slug for s in only_h4] == [None]          # its reference is not in this invocation
+    with pytest.raises(ValueError, match="deconfound_arms"):
+        ce.build_suite_specs("tier1_deconfound", {**ce.CONFIG, "deconfound_arms": ("nope",)})
+
+
+def test_refresh_keeps_the_arms_of_an_earlier_refresh_of_the_same_suite(tmp_path: Path) -> None:
+    # A later invocation of a suite can build other arms (tier1_corpora with second_corpus switched from wiki-en
+    # to wiki-ja builds wiki_ja__* where the first built wiki_en__*); the earlier arms must stay indexed.
+    local_root = tmp_path / "local"
+    drive_root = tmp_path / "drive"
+    by_slug = {spec.arm_slug: spec for spec in ce.build_suite_specs("tier1_nongroup", compute_counts=False)}
+    for slug, ce_val in (("evaluated", 3.50), ("nongroup_affine_pair", 3.60), ("nongroup_lowrank_pair", 3.62)):
+        for s, d in by_slug[slug].seeds:
+            _write_fake_run(drive_root / "tier1_nongroup" / slug, f"{math.exp(ce_val):.2f}_{ce.run_label(slug, s, d)}",
+                            seed=s, data_seed=d, test_best_ce=ce_val)
+
+    manifest = ce.load_existing_manifest(local_root, drive_root)
+    roots = [drive_root, local_root]
+    ce.refresh_suite_manifest_entry(manifest, [by_slug["evaluated"], by_slug["nongroup_affine_pair"]], roots)
+    ce.refresh_suite_manifest_entry(manifest, [by_slug["evaluated"], by_slug["nongroup_lowrank_pair"]], roots)
+
+    arms = manifest["suites"]["tier1_nongroup"]["arms"]
+    assert {"evaluated", "nongroup_affine_pair", "nongroup_lowrank_pair"} <= set(arms)
+    n_seeds = len(by_slug["nongroup_affine_pair"].seeds)
+    assert len(arms["nongroup_affine_pair"]["runs"]) == n_seeds
+    assert arms["nongroup_affine_pair"]["paired_vs_ref"]["n_paired"] == n_seeds
+    assert arms["nongroup_lowrank_pair"]["paired_vs_ref"]["n_paired"] == n_seeds
 
 
 def test_manifest_paired_delta_ce_and_latex_summary(tmp_path: Path) -> None:
@@ -787,4 +845,56 @@ def test_posthoc_f1_f4_suite_dispatch_and_filtering(tmp_path: Path, monkeypatch:
     assert "Appendix F (`tab:interventions`) LaTeX Rows" in summary_md
     assert "Shared-Protocol Rescore Comparison" in summary_md
     assert "+0.3500" in summary_md
+
+
+def test_posthoc_f1_f4_suite_records_failures_and_reuses_scored_reports(tmp_path: Path,
+                                                                        monkeypatch: pytest.MonkeyPatch) -> None:
+    import vfe3.frame_interventions as fi
+
+    local_root = tmp_path / "local"
+    drive_root = tmp_path / "drive"
+    for name in ("35.06_evaluated_s6_d3", "36.10_nongroup_affine_pair_s6_d3"):
+        run = _write_fake_run(drive_root / "tier1_nongroup" / name.split("_s6")[0].split("_", 1)[1], name,
+                              seed=6, data_seed=3)
+        (run / "best_model.pt").write_bytes(b"fake-vfe")
+    why = "frame_parameterization='nongroup_affine_pair' stores (A_i, B_i) with B_i A_i != I"
+    calls: list[str] = []
+    fail = {"36.10_nongroup_affine_pair_s6_d3"}
+
+    def fake_f1_f4(run_dir, *, split="validation", max_seq_len=None, eval_stride=None, device="cuda", out_path=None):
+        name = Path(run_dir).name
+        calls.append(name)
+        if name in fail:
+            raise RuntimeError("stream cache missing")
+        na = {"F1_embed": why} if "nongroup" in name else {}
+        out = {"split": split, "protocol": {"seq_len": max_seq_len, "eval_stride": eval_stride},
+               "intervention_schema": fi.INTERVENTION_SCHEMA, "not_applicable": na,
+               "modes": {"full": {"ce": 3.55, "delta_ce_vs_full": 0.0},
+                         "F1_embed": {"ce": None if na else 3.6, "delta_ce_vs_full": None if na else 0.05}}}
+        Path(out_path).write_text(json.dumps(out), encoding="utf-8")
+        return out
+
+    monkeypatch.setattr(fi, "run_checkpoint_f1_f4", fake_f1_f4)
+    monkeypatch.setattr(fi, "run_shared_protocol_rescore", lambda run_dirs, **kw: {"comparison_table": "t"})
+    cfg = {**ce.CONFIG, "suite": "posthoc_f1_f4", "dry_run": False, "require_clean_git": False, "device": "cpu",
+           "local_work_dir": str(local_root), "drive_sync_dir": str(drive_root)}
+
+    first = {r["run_name"]: r for r in ce.run_suite(cfg)["interventions"]}
+    assert first["36.10_nongroup_affine_pair_s6_d3"]["error"] == "RuntimeError: stream cache missing"
+    assert first["35.06_evaluated_s6_d3"]["modes"]["F1_embed"]["delta_ce_vs_full"] == 0.05
+
+    fail.clear()
+    calls.clear()
+    second = {r["run_name"]: r for r in ce.run_suite(cfg)["interventions"]}
+    assert calls == ["36.10_nongroup_affine_pair_s6_d3"]              # the scored checkpoint is reused
+    assert second["35.06_evaluated_s6_d3"]["reused"] is True
+    summary_md = (drive_root / "colab_summary.md").read_text(encoding="utf-8")
+    assert f"`36.10_nongroup_affine_pair_s6_d3` F1_embed: not applicable ({why})" in summary_md
+
+    stale = local_root / "posthoc_f1_f4" / "35.06_evaluated_s6_d3_frame_interventions_validation.json"
+    payload = json.loads(stale.read_text(encoding="utf-8"))
+    payload.pop("intervention_schema")
+    stale.write_text(json.dumps(payload), encoding="utf-8")
+    (drive_root / "posthoc_f1_f4" / stale.name).write_text(json.dumps(payload), encoding="utf-8")
+    assert ce._reusable_f1_f4_report(stale, "validation", 256, 64) is None   # pre-guard reports are rescored
 
