@@ -24,10 +24,19 @@ form (``GL(K)_attention_v2.tex``, Theorem ``cor:normal_form`` / Appendix F ``tab
 All hooks, attribute overrides, and zero-stride parameter views are scoped inside an
 :class:`contextlib.ExitStack` and guaranteed to restore the model and module bindings completely
 on exit, including when an exception is raised.
+
+A channel ablation is undefined, and reported as not applicable rather than evaluated
+(:func:`inapplicable_reasons`), where the reference-coordinate normal form it presupposes does not
+exist: under a non-group ``frame_parameterization`` the stored pair :math:`(A_i, B_i)` has
+:math:`B_i A_i \ne I`, so F1-F4 are undefined while ``all_frames_identity`` (:math:`A_i = B_i = I`)
+stays defined; and F3 is undefined where the validator does not admit
+``block_coordinates='reference'`` for the model's block (a covariance-reading norm such as
+``mahalanobis``, or a ``gauge_gate`` MLP), since F3 runs the block through that route.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import math
 import time
 from contextlib import ExitStack, contextmanager
@@ -288,6 +297,49 @@ def structural_noop_reasons(model: nn.Module) -> Dict[str, Optional[str]]:
             "(xi_i = U_i^{-1} mu_i, C_i = U_i^{-1} Sigma_i U_i^{-T})"
         )
 
+    return reasons
+
+
+# Bumped when a saved report's meaning changes; reports without it predate the not-applicable guards.
+INTERVENTION_SCHEMA: int = 2
+
+
+def inapplicable_reasons(model: nn.Module) -> Dict[str, Optional[str]]:
+    r"""Map each mode in :data:`ROLE_MODES` to ``None`` (defined) or why its ablation is undefined here.
+
+    A channel ablation :math:`U_i \to I` presupposes the reference-coordinate normal form
+    (``cor:normal_form``), which needs the stored inverse frame to invert the forward frame. The non-group
+    parameterizations store :math:`(A_i, B_i)` with :math:`B_i A_i \ne I` (``vfe3/config.py``,
+    ``frame_parameterization``), so F1-F4 are undefined there; F1, for one, would feed :math:`A_i\mu_p` and the
+    model would read :math:`B_i A_i \mu_p \ne \mu_p`. ``all_frames_identity`` zeroes the frame tables to
+    :math:`A_i = B_i = I` and stays defined. F3 runs a local block through the reference-coordinate route of
+    ``vfe3.model.block``, which is defined only where the validator admits ``block_coordinates='reference'``
+    for that block; on the ``canonical_frame`` route it conjugates a mean-only norm, which is defined only for
+    ``norm_type_block`` ``'none'`` or ``'layernorm'``. A structural no-op (:func:`structural_noop_reasons`)
+    takes precedence: its ablation is the identity map and is reported as such.
+    """
+    cfg = model.cfg
+    reasons: Dict[str, Optional[str]] = {mode: None for mode in ROLE_MODES}
+    parameterization = getattr(cfg, "frame_parameterization", "group_exp")
+    if parameterization != "group_exp":
+        why = (f"frame_parameterization={parameterization!r} stores (A_i, B_i) with B_i A_i != I, so the "
+               "reference-coordinate normal form (cor:normal_form) does not exist and a channel-wise U_i -> I "
+               "ablation is undefined; all_frames_identity (A_i = B_i = I) is the defined ablation")
+        for mode in ("F1_embed", "F2_attention", "F3_mlp", "F4_decode"):
+            reasons[mode] = why
+        return reasons
+    if getattr(cfg, "block_coordinates", "local") != "reference":
+        if _has_canonical_frame_mlp(model):
+            norm_type = getattr(cfg, "norm_type_block", "none")
+            if getattr(model, "block_norm", None) is not None and norm_type not in ("none", "layernorm"):
+                reasons["F3_mlp"] = (
+                    f"norm_type_block={norm_type!r} reads the covariance, and the canonical_frame route conjugates "
+                    "a mean-only norm, which would pair the reference mean with the local covariance")
+        else:
+            try:
+                dataclasses.replace(cfg, block_coordinates="reference")
+            except ValueError as exc:
+                reasons["F3_mlp"] = f"the block has no reference-coordinate route: {exc}"
     return reasons
 
 
@@ -701,6 +753,12 @@ def role_frame_intervention(model: nn.Module, mode: str) -> Iterator[Dict[str, A
         raise ValueError(f"mode must be one of {ROLE_MODES}, got {mode!r}")
 
     noop_reason = structural_noop_reasons(model)[mode]
+    if noop_reason is None:
+        na_reason = inapplicable_reasons(model)[mode]
+        if na_reason is not None:
+            from vfe3.posthoc.interventions import NotApplicable
+
+            raise NotApplicable(f"{mode}: {na_reason}")
     record: Dict[str, Any] = {
         "mode": mode,
         "structural_noop": noop_reason is not None,
@@ -767,11 +825,23 @@ def evaluate_frame_interventions(
         loader = list(val_loader)
 
     noops = structural_noop_reasons(model)
+    inapplicable = {m: r for m, r in inapplicable_reasons(model).items() if r is not None and noops[m] is None}
     results_by_mode: Dict[str, Dict[str, Any]] = {}
     was_training = model.training
     model.eval()
     try:
         for mode in requested:
+            if mode in inapplicable:
+                # Undefined ablation: recorded, not evaluated, and no delta is reported.
+                results_by_mode[mode] = {
+                    "ce": None, "ppl": None, "bits_per_token": None, "bpc": None,
+                    "scored_targets": None, "expected_targets": None, "excluded_targets": None,
+                    "structural_noop": False, "noop_reason": None,
+                    "not_applicable": True, "not_applicable_reason": inapplicable[mode], "seconds": 0.0,
+                }
+                if log is not None:
+                    log(f"[f1-f4] {mode:<20} not applicable: {inapplicable[mode]}")
+                continue
             t0 = time.perf_counter()
             with (
                 torch.random.fork_rng(devices=[resolved_device] if resolved_device.type == "cuda" else []),
@@ -796,6 +866,8 @@ def evaluate_frame_interventions(
                 "excluded_targets": int(metrics["excluded_targets"]),
                 "structural_noop": bool(rec["structural_noop"]),
                 "noop_reason": rec["noop_reason"],
+                "not_applicable": False,
+                "not_applicable_reason": None,
                 "seconds": float(elapsed),
             }
             results_by_mode[mode] = entry
@@ -809,7 +881,7 @@ def evaluate_frame_interventions(
     full_ce: Optional[float] = results_by_mode["full"]["ce"] if "full" in results_by_mode else None
     full_ppl: Optional[float] = results_by_mode["full"]["ppl"] if "full" in results_by_mode else None
     for mode, entry in results_by_mode.items():
-        if full_ce is None:
+        if full_ce is None or entry["ce"] is None:
             entry["delta_ce_vs_full"] = None
             entry["delta_ppl_vs_full"] = None
         elif mode == "full":
@@ -824,6 +896,8 @@ def evaluate_frame_interventions(
         "full_ce": full_ce,
         "full_ppl": full_ppl,
         "structural_noops": {m: r for m, r in noops.items() if r is not None},
+        "not_applicable": inapplicable,
+        "intervention_schema": INTERVENTION_SCHEMA,
         "model_metadata": _model_metadata(model),
         "device": str(resolved_device),
         "max_batches": max_batches,

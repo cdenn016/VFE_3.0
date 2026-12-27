@@ -43,6 +43,8 @@ def _make_model(
     n_layers: int = 2,
     phi_scale: float = 0.35,
     seed: int = 17,
+    norm_type_block: str = "layernorm",
+    block_mlp_mode: str = "coordinate",
     **extra: Any,
 ) -> VFEModel:
     torch.manual_seed(seed)
@@ -61,10 +63,10 @@ def _make_model(
         gauge_transport="on",
         pos_phi=pos_phi,
         rope_mode=rope_mode,
-        norm_type_block="layernorm",
+        norm_type_block=norm_type_block,
         layernorm_affine=True,
         use_block_mlp=True,
-        block_mlp_mode="coordinate",
+        block_mlp_mode=block_mlp_mode,
         block_mlp_expansion=2,
         block_coordinates=block_coordinates,
         decode_mode=decode_mode,
@@ -366,6 +368,55 @@ def test_context_manager_restores_all_state_on_exception() -> None:
 
         after = train_evaluate(model, loader, device=device)
         assert after["ce"] == baseline["ce"]
+
+
+_NONGROUP = dict(m_phi_update_mode="adamw", phi_frame_condition_max=None, phi_mstep_max_matrix_norm=None)
+
+
+@pytest.mark.parametrize("parameterization", ["nongroup_affine_signed", "nongroup_affine_pair"])
+def test_nongroup_frames_make_channel_modes_not_applicable(parameterization: str) -> None:
+    from vfe3.frame_interventions import inapplicable_reasons
+    from vfe3.posthoc.interventions import NotApplicable
+
+    model = _make_model(frame_parameterization=parameterization, **_NONGROUP)
+    channels = ("F1_embed", "F2_attention", "F3_mlp", "F4_decode")
+    reasons = inapplicable_reasons(model)
+    assert all("B_i A_i != I" in reasons[m] for m in channels)
+    assert reasons["full"] is None and reasons["all_frames_identity"] is None
+    with pytest.raises(NotApplicable, match="F1_embed"):
+        with role_frame_intervention(model, "F1_embed"):
+            pass
+
+    report = evaluate_frame_interventions(model, _make_loader(), device=torch.device("cpu"))
+    for mode in channels:
+        entry = report["modes"][mode]
+        assert entry["not_applicable"] and entry["ce"] is None and entry["delta_ce_vs_full"] is None
+    assert set(report["not_applicable"]) == set(channels)
+    identity = report["modes"]["all_frames_identity"]
+    assert not identity["not_applicable"] and math.isfinite(identity["delta_ce_vs_full"])
+    assert report["intervention_schema"] == 2
+    json.dumps(report)
+
+
+def test_f3_is_not_applicable_where_the_block_has_no_reference_route() -> None:
+    from vfe3.frame_interventions import inapplicable_reasons
+    from vfe3.posthoc.interventions import NotApplicable
+
+    # The validator admits block_coordinates='reference' only with norm 'none' or 'layernorm'; F3 would otherwise
+    # pair the reference mean with the local covariance in the Mahalanobis norm.
+    model = _make_model(norm_type_block="mahalanobis", block_norm_covariance="passthrough")
+    reasons = inapplicable_reasons(model)
+    assert "no reference-coordinate route" in reasons["F3_mlp"] and "mahalanobis" in reasons["F3_mlp"]
+    assert all(reasons[m] is None for m in ROLE_MODES if m != "F3_mlp")
+    with pytest.raises(NotApplicable):
+        with role_frame_intervention(model, "F3_mlp"):
+            pass
+    report = evaluate_frame_interventions(model, _make_loader(), device=torch.device("cpu"),
+                                          modes=("full", "F3_mlp", "F4_decode"))
+    assert report["modes"]["F3_mlp"]["not_applicable"]
+    assert math.isfinite(report["modes"]["F4_decode"]["delta_ce_vs_full"])
+
+    assert inapplicable_reasons(_make_model())["F3_mlp"] is None    # LayerNorm + coordinate MLP keeps F3
 
 
 def test_invalid_mode_raises() -> None:

@@ -37,6 +37,14 @@ Suites
                                ``edges_pure_gauge_r8`` that matches the curved arm's parameter count,
                                and the curved arm at a second cap, ``edges_lowrank_cap1``), each paired
                                with the ``evaluated`` reference; ``receiver_links_arms`` selects the arms.
+* ``"tier1_deconfound"``     : 3-seed ``paper_arms`` base protocol removing the H3 and H4 confounds of the
+                               2026-12-26 audit (``DECONFOUND_ARMS``): ``evaluated_row_min`` and
+                               ``mean_distance_row_min`` (``routing_kl_max_reference="row_min"``, so no
+                               row routes by the prior alone), and ``evaluated_adamw`` and
+                               ``block_family_adamw`` (the AdamW table step of the covariant stack
+                               ``block_family_reference``). Optional config keys: ``deconfound_arms``
+                               (default: all four) and ``deconfound_h3_decode_covariance`` (default None,
+                               the base decoder; e.g. ``"constant"`` in both H3 arms).
 * ``"tier2_2512_controls"``  : Matched controls on the ``25.12`` (K=192, 8L, 120k) run:
                                ``2512_decode_constant`` (``decode_covariance="constant"``),
                                ``2512_chart_affine`` (``content_link_chart="affine"``), and
@@ -124,6 +132,7 @@ TRAINING_SUITES: Tuple[str, ...] = (
     "tier1_covariant_rest",
     "tier1_corpora",
     "tier1_receiver_links",
+    "tier1_deconfound",
     "tier2_2512_controls",
 )
 POSTHOC_SUITES: Tuple[str, ...] = ("posthoc_f1_f4", "posthoc_h6_h7", "posthoc_h8")
@@ -183,6 +192,46 @@ RECEIVER_LINK_ARMS: Dict[str, Tuple[str, Dict[str, Any], str]] = {
         "did; EXPENSIVE",
     ),
 }
+# tier1_deconfound: slug -> (label, overrides of the k128 base, reference slug, note). Each pair removes one confound
+# of the 2026-12-26 audit. H3: the base caps routing costs under routing_kl_max_reference='query_shifted', whose
+# shift c_i + m_i is zero for mean_distance (vfe3/config.py), so the Gaussian-KL router is capped on shifted costs and
+# mean_distance on raw ones; mean_distance clamped 52-67% of its costs at kl_max, and rows whose every cost was capped
+# routed by the ALiBi prior alone (whole heads in every seed). Both H3 arms here cap under 'row_min'. H4: the
+# covariant stack block_family_reference differs from evaluated in its family, its reference coordinates and its
+# table step (AdamW where the base uses the Fisher step), so its gap to evaluated does not isolate covariance.
+DECONFOUND_ARMS: Dict[str, Tuple[str, Dict[str, Any], Optional[str], str]] = {
+    "evaluated_row_min": (
+        "H3 reference: evaluated, row-min routing cap",
+        {"routing_kl_max_reference": "row_min"},
+        None,
+        "routing_kl_max_reference='row_min' (D_ij - min_j D_ij clamped at kl_max) in place of the base's "
+        "'query_shifted', the cap both H3 arms share, so no row routes by the prior alone; the reference of "
+        "mean_distance_row_min",
+    ),
+    "mean_distance_row_min": (
+        "H3: covariance-blind routing (mean distance), row-min routing cap",
+        {"relational_routing": "mean_distance", "routing_kl_max_reference": "row_min"},
+        "evaluated_row_min",
+        "relational_routing='mean_distance' with routing_kl_max_reference='row_min'; differs from evaluated_row_min "
+        "in the router alone",
+    ),
+    "evaluated_adamw": (
+        "H4 reference: evaluated, AdamW table step",
+        {"m_table_update_mode": "adamw"},
+        None,
+        "m_table_update_mode='adamw', the table step of block_family_reference and block_family_cholesky "
+        "(tier1_covariant_rest); against evaluated it measures the table optimizer alone",
+    ),
+    "block_family_adamw": (
+        "H4: head-block family in local coordinates, AdamW table step",
+        {"family": "gaussian_block", "m_table_update_mode": "adamw"},
+        "evaluated_adamw",
+        "family='gaussian_block' with m_table_update_mode='adamw'; block_family_reference (tier1_covariant_rest, same "
+        "table step) differs from it only in the reference coordinates of normalization, MLP and decoder, so that "
+        "pair isolates the cost of the covariant stack",
+    ),
+}
+_H3_DECONFOUND_ARMS: Tuple[str, ...] = ("evaluated_row_min", "mean_distance_row_min")
 SECOND_CORPORA: Tuple[str, ...] = ("wiki-en", "wiki-ja")
 
 # Reference headline PPL of the 25.12 K=192 8L 120k baseline run (used for paired Delta CE in tier2).
@@ -654,6 +703,9 @@ def effective_config(
     unknown_arms = [a for a in cfg.get("receiver_links_arms") or () if a not in RECEIVER_LINK_ARMS]
     if unknown_arms:
         raise ValueError(f"receiver_links_arms {unknown_arms} are not in {tuple(RECEIVER_LINK_ARMS)}")
+    unknown_deconfound = [a for a in cfg.get("deconfound_arms") or () if a not in DECONFOUND_ARMS]
+    if unknown_deconfound:
+        raise ValueError(f"deconfound_arms {unknown_deconfound} are not in {tuple(DECONFOUND_ARMS)}")
     if len(cfg["seeds"]) != len(cfg["data_seeds"]):
         raise ValueError(
             f"seeds (len {len(cfg['seeds'])}) and data_seeds (len {len(cfg['data_seeds'])}) must match"
@@ -933,6 +985,52 @@ def _build_tier1_receiver_links(cfg_map: Mapping[str, Any], *, compute_counts: b
     return specs
 
 
+def _build_tier1_deconfound(cfg_map: Mapping[str, Any], *, compute_counts: bool) -> List[RunSpec]:
+    r"""Build the 3-seed H3 and H4 de-confounding arms (:data:`DECONFOUND_ARMS`) on the k128 base.
+
+    Every arm differs from the base in its declared overrides alone, and an override the base already has is
+    refused, so no arm silently equals ``evaluated``. ``deconfound_h3_decode_covariance``, when set, is added to
+    both H3 arms, which keeps them paired.
+    """
+    import paper_arms as pa
+
+    base_cfg = load_k128_base_cfg()
+    seeds = tier1_seed_pairs(cfg_map)
+    ckpt_every = cfg_map.get("checkpoint_interval")
+    arms = tuple(cfg_map.get("deconfound_arms") or DECONFOUND_ARMS)
+    unknown = [a for a in arms if a not in DECONFOUND_ARMS]
+    if unknown:
+        raise ValueError(f"deconfound_arms {unknown} are not in {tuple(DECONFOUND_ARMS)}")
+    decode_covariance = cfg_map.get("deconfound_h3_decode_covariance")
+    specs: List[RunSpec] = []
+    for slug in arms:
+        label, declared, ref_slug, note = DECONFOUND_ARMS[slug]
+        overrides = dict(declared)
+        notes = [note]
+        if decode_covariance is not None and slug in _H3_DECONFOUND_ARMS:
+            overrides["decode_covariance"] = str(decode_covariance)
+            notes.append(f"decode_covariance={decode_covariance!r} in both H3 arms")
+        already = sorted(k for k, v in overrides.items() if getattr(base_cfg, k) == v)
+        if already:
+            raise ValueError(f"tier1_deconfound arm {slug!r}: the k128 base already has {already}")
+        arm_cfg = pa.rebuild(base_cfg, overrides, f"tier1_deconfound: {slug}")
+        spec = RunSpec(
+            suite="tier1_deconfound",
+            arm_slug=slug,
+            arm_label=label,
+            kind="vfe",
+            dataset="wikitext-103",
+            cfg=_apply_checkpoint_cadence(arm_cfg, ckpt_every),
+            seeds=list(seeds),
+            reference_slug=ref_slug if ref_slug in arms else None,
+            notes=notes,
+        )
+        if compute_counts:
+            spec.params = _compute_spec_params(spec)
+        specs.append(spec)
+    return specs
+
+
 def _build_tier1_corpora(cfg_map: Mapping[str, Any], *, compute_counts: bool) -> List[RunSpec]:
     r"""Build the clean-git 3-seed core 4-arm suite on ``wikitext-103-word-eos`` and ``second_corpus``."""
     import paper_arms as pa
@@ -1071,6 +1169,8 @@ def build_suite_specs(
         return _build_tier1_corpora(cfg, compute_counts=compute_counts)
     if suite_name == "tier1_receiver_links":
         return _build_tier1_receiver_links(cfg, compute_counts=compute_counts)
+    if suite_name == "tier1_deconfound":
+        return _build_tier1_deconfound(cfg, compute_counts=compute_counts)
     if suite_name == "tier2_2512_controls":
         return _build_tier2_2512_controls(cfg, compute_counts=compute_counts)
     if suite_name == "all":
@@ -1618,6 +1718,15 @@ def render_summary_markdown(manifest: Mapping[str, Any]) -> str:
                     f"{_d_tex('F4_decode')} & {_d_tex('all_frames_identity')} \\\\"
                 )
             lines.extend(["```", ""])
+            notes: List[str] = []
+            for rec in interventions:
+                name = rec.get("run_name", "")
+                if rec.get("error"):
+                    notes.append(f"- `{name}`: failed, {rec['error']}")
+                for mode_name, why in (rec.get("not_applicable") or {}).items():
+                    notes.append(f"- `{name}` {mode_name}: not applicable ({why})")
+            if notes:
+                lines.extend(["Modes shown as `--`:", "", *notes, ""])
 
         rescore = posthoc.get("rescore")
         if isinstance(rescore, Mapping) and rescore.get("comparison_table"):
@@ -1629,6 +1738,37 @@ def render_summary_markdown(manifest: Mapping[str, Any]) -> str:
                 "```",
                 "",
             ])
+
+    h6_h7 = manifest.get("posthoc_h6_h7")
+    if isinstance(h6_h7, Mapping) and h6_h7.get("reports"):
+        reports = list(h6_h7["reports"])
+        ks = sorted({int(k) for rep in reports for k in (rep.get("top_k") or {})})
+        lines.append("## Post-Hoc H6/H7 Routing Interventions")
+        lines.append("")
+        lines.append("| Checkpoint | Split | Full CE | " + " | ".join(f"top-{k} dCE" for k in ks)
+                     + " | largest head-ablation dCE |")
+        lines.append("| --- | --- | ---: | " + " | ".join("---:" for _ in ks) + " | ---: |")
+        skipped: List[str] = []
+        for rep in reports:
+            if rep.get("not_applicable"):
+                skipped.append(f"- `{rep.get('run_name', '')}`: not applicable ({rep['not_applicable']})")
+                continue
+            top_k = {int(k): v for k, v in (rep.get("top_k") or {}).items()}
+            cells = []
+            for k in ks:
+                val = _finite_float((top_k.get(k) or {}).get("delta_ce"))
+                cells.append(f"{val:+.4f}" if val is not None else "--")
+            ablations = [_finite_float(d) for row in (rep.get("by_layer") or {}).values()
+                         for d in ((row or {}).get("ablate") or {}).values()]
+            ablations = [a for a in ablations if a is not None]
+            largest = f"{max(ablations):+.4f}" if ablations else "--"
+            full_ce = _finite_float((rep.get("full") or {}).get("ce"))
+            full_str = f"{full_ce:.4f}" if full_ce is not None else "--"
+            lines.append(f"| `{rep.get('run_name', '')}` | `{rep.get('split', '')}` | {full_str} | "
+                         + " | ".join(cells) + f" | {largest} |")
+        lines.append("")
+        if skipped:
+            lines.extend(skipped + [""])
 
     h8 = manifest.get("posthoc_h8")
     if isinstance(h8, Mapping) and h8.get("reports"):
@@ -1787,7 +1927,10 @@ def refresh_suite_manifest_entry(
                     runs_by_slug[spec.arm_slug], ref_scalar_ce=spec.reference_ce
                 )
 
-        manifest["suites"][suite_name] = {"arms": arms_out}
+        # Merge, not replace: a later invocation of the suite can build other arms (tier1_corpora with another
+        # second_corpus), and the arms of earlier invocations stay indexed with their last refreshed entries.
+        suite_entry = manifest["suites"].setdefault(suite_name, {})
+        suite_entry.setdefault("arms", {}).update(arms_out)
 
 
 # ================================================================================================
@@ -1834,6 +1977,30 @@ def discover_posthoc_checkpoints(cfg: Mapping[str, Any], search_roots: Sequence[
     return found
 
 
+def _reusable_f1_f4_report(path: Path, split: str, seq_len: int, eval_stride: int) -> Optional[Dict[str, Any]]:
+    r"""The saved F1-F4 report at ``path`` if it was scored under the current schema and protocol, else None.
+
+    A report without the current ``intervention_schema`` predates the not-applicable guards of
+    :func:`vfe3.frame_interventions.inapplicable_reasons` and may carry undefined channel deltas, so it is rescored.
+    """
+    from vfe3.frame_interventions import INTERVENTION_SCHEMA
+
+    if not path.is_file():
+        return None
+    try:
+        report = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(report, dict):
+        return None
+    protocol = report.get("protocol") or {}
+    if (report.get("intervention_schema") != INTERVENTION_SCHEMA or report.get("split") != split
+            or protocol.get("seq_len") != seq_len or protocol.get("eval_stride") != eval_stride
+            or not isinstance(report.get("modes"), dict)):
+        return None
+    return report
+
+
 def run_posthoc_f1_f4_suite(
     cfg: Mapping[str, Any],
     *,
@@ -1866,15 +2033,30 @@ def run_posthoc_f1_f4_suite(
     interventions: List[Dict[str, Any]] = []
     for run_dir in checkpoints:
         out_json = posthoc_dir / f"{run_dir.name}_frame_interventions_{split}.json"
+        candidates = [out_json] + ([Path(drive_sync_dir) / "posthoc_f1_f4" / out_json.name] if drive_sync_dir else [])
+        cached = next((r for r in (_reusable_f1_f4_report(p, split, max_seq_len, eval_stride) for p in candidates)
+                       if r is not None), None)
+        if cached is not None:
+            logger.info("REUSE scored F1-F4 report for %s (split=%s)", run_dir, split)
+            interventions.append({"run_dir": str(run_dir), "run_name": run_dir.name, "split": split,
+                                  "reused": True, **cached})
+            continue
         logger.info("Running F1-F4 interventions on %s (split=%s)...", run_dir, split)
-        result = run_checkpoint_f1_f4(
-            run_dir,
-            split=split,
-            max_seq_len=max_seq_len,
-            eval_stride=eval_stride,
-            device=device,
-            out_path=out_json,
-        )
+        try:
+            result = run_checkpoint_f1_f4(
+                run_dir,
+                split=split,
+                max_seq_len=max_seq_len,
+                eval_stride=eval_stride,
+                device=device,
+                out_path=out_json,
+            )
+        except Exception as exc:
+            # One checkpoint's failure is logged with its traceback and recorded; the others are still scored.
+            logger.exception("F1-F4 interventions failed on %s", run_dir)
+            interventions.append({"run_dir": str(run_dir), "run_name": run_dir.name, "split": split,
+                                  "error": f"{type(exc).__name__}: {exc}"})
+            continue
         record = {"run_dir": str(run_dir), "run_name": run_dir.name, "split": split, **result}
         interventions.append(record)
         if drive_sync_dir is not None and out_json.is_file():
@@ -1885,15 +2067,19 @@ def run_posthoc_f1_f4_suite(
         "Running shared-protocol rescore on %d checkpoint(s) (split=%s, L=%d, stride=%d)...",
         len(checkpoints), rescore_split, max_seq_len, eval_stride,
     )
-    rescore = run_shared_protocol_rescore(
-        checkpoints,
-        max_seq_len=max_seq_len,
-        eval_stride=eval_stride,
-        split=rescore_split,
-        device=device,
-        out_path=rescore_out,
-        overwrite=True,
-    )
+    try:
+        rescore = run_shared_protocol_rescore(
+            checkpoints,
+            max_seq_len=max_seq_len,
+            eval_stride=eval_stride,
+            split=rescore_split,
+            device=device,
+            out_path=rescore_out,
+            overwrite=True,
+        )
+    except Exception as exc:
+        logger.exception("shared-protocol rescore failed")
+        rescore = {"error": f"{type(exc).__name__}: {exc}"}
     if drive_sync_dir is not None and rescore_out.is_file():
         sync_file_to_drive(rescore_out, Path(drive_sync_dir) / "posthoc_f1_f4" / rescore_out.name)
 
