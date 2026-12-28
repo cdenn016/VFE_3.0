@@ -19,11 +19,12 @@ _MLP_SETTINGS = {
 
 @pytest.fixture(autouse=True)
 def _local_launcher_profiles(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Exercise launcher construction with an explicit, small MLP experiment (the drivers' covariance switches off,
-    whatever the user set)."""
+    """Exercise launcher construction with an explicit, small MLP experiment (the drivers' covariance switches and
+    ablation's exact-route switch off, whatever the user set)."""
     monkeypatch.setattr(ablation, "BASELINE_CONFIG", config_values(**_MLP_SETTINGS))
     monkeypatch.setattr(train_vfe3, "config", config_values(**_MLP_SETTINGS))
     monkeypatch.setattr(ablation, "fully_gauge_covariant", False)
+    monkeypatch.setattr(ablation, "principled_exact_route", False)
     monkeypatch.setattr(train_vfe3, "fully_gauge_covariant", False)
 
 

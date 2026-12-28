@@ -328,6 +328,7 @@ def test_inert_sweep_is_rejected_when_selected(monkeypatch: pytest.MonkeyPatch) 
     baseline = serialize_config(_cfg(_launcher()))
     monkeypatch.setattr(ablation, "_resolved_sweep_baseline", lambda: dict(baseline))
     monkeypatch.setattr(ablation, "fully_gauge_covariant", False)               # the driver switch is the user's; off here
+    monkeypatch.setattr(ablation, "principled_exact_route", False)
     # The registered sigma_max sweep requires its sigma E-step; without it the ceiling is inert on this baseline.
     monkeypatch.setitem(ablation.SWEEPS, "sigma_max_unrouted", {"param": "sigma_max", "values": [1, 100]})
     # The registered lambda_beta sweep requires projected_gradient; without it the weight is inert on this baseline.

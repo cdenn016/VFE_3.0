@@ -94,6 +94,7 @@ def test_ablation_switch_overrides_the_baseline_and_refuses_breaking_arms(monkey
     import ablation
 
     monkeypatch.setattr(ablation, "fully_gauge_covariant", False)
+    monkeypatch.setattr(ablation, "principled_exact_route", False)
     assert ablation._resolved_sweep_baseline() == ablation.BASELINE_CONFIG          # off: the baseline as written
     config = CASES["diagonal_chunked"]
     monkeypatch.setattr(ablation, "BASELINE_CONFIG", config)

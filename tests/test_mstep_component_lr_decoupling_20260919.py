@@ -172,6 +172,7 @@ def fixed_component_sweeps(monkeypatch: pytest.MonkeyPatch) -> None:
                                      m_pos_phi_lr=None, m_layernorm_lr=None))
     monkeypatch.setattr(ablation, "_resolved_sweep_baseline", lambda: dict(baseline))
     monkeypatch.setattr(ablation, "fully_gauge_covariant", False)               # the driver switch is the user's; off here
+    monkeypatch.setattr(ablation, "principled_exact_route", False)
     for name, values in (("m_pos_phi_lr", [0.0005, 0.0015, 0.003, 0.006]),
                          ("m_layernorm_lr", [0.001, 0.003, 0.009, 0.02])):
         monkeypatch.setitem(ablation.SWEEPS, name, dict(ablation.SWEEPS[name], values=values))
