@@ -27,7 +27,7 @@ def _full_order(loader):
 
 
 def _loader(generator):
-    return ds.make_dataloader("x", "train", 8, 4, shuffle=True, generator=generator)
+    return ds.make_dataloader("wikitext-103", "train", 8, 4, shuffle=True, generator=generator)
 
 
 def test_same_generator_seed_gives_identical_order(monkeypatch):

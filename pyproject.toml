@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=61"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,6 +7,8 @@ name = "vfe3"
 version = "0.0.1"
 description = "Gauge-theoretic VFE transformer, clean-room rebuild (V3)"
 requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
 # numpy/matplotlib are HARD deps (audit 2026-07-05 m16): vfe3/viz/figures.py imports both
 # unconditionally and finalization always attempts figure generation (no setting skips it),
 # so a torch-only install would complete a full training run and then crash at finalize.

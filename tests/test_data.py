@@ -55,6 +55,33 @@ def test_token_windows_never_casts_the_backing_corpus(monkeypatch):
     assert converted_numel == [9]
 
 
+@pytest.mark.parametrize("call", [
+    lambda root: cache_path("wikitext-103-words", "train", cache_dir=root),
+    lambda root: tokenizer_vocab_size("wiki-de"),
+    lambda root: tiktoken_encoding_name("wiki-de"),
+    lambda root: get_tiktoken_decoder("wiki-de"),
+], ids=["cache_path", "vocab_size", "encoding_name", "decoder"])
+def test_unknown_dataset_name_is_rejected(tmp_path, call):
+    # A misspelled or unregistered corpus must not take the GPT-2 cache name, vocabulary, or decoder.
+    with pytest.raises(ValueError, match="unknown dataset"):
+        call(tmp_path)
+
+
+@pytest.mark.parametrize("dataset, tag", [
+    ("wikitext-103", "tiktoken"),
+    ("wikitext-2", "tiktoken"),
+    ("synthetic-period3", "tiktoken"),
+    ("wiki-en", "tiktoken_cl100k"),
+    ("wiki-ja", "tiktoken_cl100k"),
+    ("wiki-ar", "tiktoken_cl100k"),
+    ("wikitext-103-word", "word"),
+    ("wikitext-103-word-eos", "word"),
+])
+def test_registered_dataset_keeps_its_cache_tokenizer_tag(dataset, tag):
+    # The tag is part of the cache file name and of saved run identities.
+    assert _tokenizer_tag(dataset) == tag
+
+
 def test_get_tiktoken_decoder_synthetic_is_none():
     # The synthetic anchor has no real tokenizer, so no decoder (the caller emits no sample text).
     assert get_tiktoken_decoder("synthetic-period3") is None
@@ -196,14 +223,14 @@ def test_make_dataloader_eval_keeps_tail_and_is_sequential(monkeypatch):
     # Evaluation covers 29 transitions in 8 windows; training keeps its legacy 7 full windows.
     seq_len, batch_size = 4, 3
 
-    val = dsmod.make_dataloader("ds", "validation", seq_len, batch_size, shuffle=False, drop_last=False)
+    val = dsmod.make_dataloader("wikitext-103", "validation", seq_len, batch_size, shuffle=False, drop_last=False)
     n_full = len(val.dataset)
     assert n_full % batch_size != 0                  # precondition: there IS a partial tail
     assert val.drop_last is False
     assert isinstance(val.sampler, SequentialSampler)
     assert sum(b[0].shape[0] for b in val) == n_full                       # tail kept
 
-    train = dsmod.make_dataloader("ds", "train", seq_len, batch_size)       # defaults: shuffle, drop_last
+    train = dsmod.make_dataloader("wikitext-103", "train", seq_len, batch_size)       # defaults: shuffle, drop_last
     assert train.drop_last is True
     assert isinstance(train.sampler, RandomSampler)
     assert sum(b[0].shape[0] for b in train) == n_full - (n_full % batch_size)   # tail dropped
