@@ -1530,10 +1530,9 @@ classified.
 
 `docs/` holds the author's working records: daily change logs (`docs/<date>.md`), audit reports,
 investigation notes and implementation plans. The directory is gitignored, so these records are
-local and are not committed; some earlier ones were force-added and remain in the repository. A
-`docs/` file that this README or a code comment cites may therefore be absent from a clone. This
-README, the field comments of `vfe3/config.py` and the module docstrings are the maintained
-reference.
+local and are not committed. A `docs/` file that this README or a code comment cites is therefore
+absent from a clone. This README, the field comments of `vfe3/config.py` and the module
+docstrings are the maintained reference.
 
 ## Outputs and diagnostics
 
