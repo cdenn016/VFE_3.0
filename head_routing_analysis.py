@@ -21,8 +21,8 @@ import os
 
 CONFIG = {
     "runs": (                                        # run directories holding best_model.pt or final_model.pt
-        r"D:\DATA_KEEP\paper_arms\k128_paper_arms\base_protocol\evaluated\35.36_evaluated_s23_d23",
-        r"D:\DATA_KEEP\paper_arms\k128_paper_arms\base_protocol\evaluated\35.05_evaluated_s54_d54",
+        "paper_arms/k128_paper_arms/base_protocol/evaluated/35.36_evaluated_s23_d23",
+        "paper_arms/k128_paper_arms/base_protocol/evaluated/35.05_evaluated_s54_d54",
     ),
     "checkpoint":                 None,              # None -> best_model.pt, else final_model.pt
     "split":                      "validation",
@@ -53,12 +53,13 @@ def main() -> None:
 
     import torch
 
+    from vfe3.paper.runs import find_run_folder
     from vfe3.posthoc.head_routing import run_checkpoint_h6_h7
 
     torch.set_num_threads(_THREADS)
     out_dir = Path(__file__).resolve().parent / "vfe3_runs" / "head_routing"
     for run in CONFIG["runs"]:
-        run_dir = Path(run)
+        run_dir = find_run_folder(run, base=Path(__file__).resolve().parent)
         report = run_checkpoint_h6_h7(
             run_dir, CONFIG["split"], CONFIG["max_seq_len"], CONFIG["eval_stride"], CONFIG["device"],
             checkpoint=CONFIG["checkpoint"], k_values=CONFIG["k_values"], ablations=CONFIG["ablations"],

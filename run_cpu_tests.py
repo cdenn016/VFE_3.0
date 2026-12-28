@@ -5,7 +5,7 @@ triton carry the ``triton`` marker, which ``tests/pytest_policy.py`` derives fro
 ``tests/test_*.py`` that runs the Triton interpreter or tests for triton (``TRITON_INTERPRETER_TESTS``, discovered,
 not listed; audit 2026-10-31 test-infrastructure-1). When the launching interpreter has triton the fast lane runs
 them with the rest. Otherwise the fast lane deselects them and a final serial ``triton`` lane runs them under
-``TRITON_PYTHON`` (``$CUDA_PYTHON``, default ``C:/anaconda/python.exe``) with ``CPU_ENVIRONMENT`` hiding CUDA. A lane
+``TRITON_PYTHON`` (``$CUDA_PYTHON``, default the launching interpreter) with ``CPU_ENVIRONMENT`` hiding CUDA. A lane
 whose interpreter has triton sets ``VFE3_REQUIRE_TRITON=1``, so a test that skips for want of triton fails there
 rather than passing as a skip. If no interpreter with triton is available the run fails unless
 ``ALLOW_MISSING_TRITON`` is set (audit 2026-10-17 item 40). Every lane prints its skips grouped by reason (audit
@@ -52,7 +52,7 @@ CPU_ENVIRONMENT = {
 # Click-to-run opt-out: True runs the lanes under an interpreter without triton, accepting that the
 # Triton interpreter tests below skip and the live decode kernel's gradients go unchecked.
 ALLOW_MISSING_TRITON = False                    # False (default) | True
-TRITON_PYTHON = os.environ.get("CUDA_PYTHON", "C:/anaconda/python.exe")   # interpreter with triton for the triton lane
+TRITON_PYTHON = os.environ.get("CUDA_PYTHON", sys.executable)   # interpreter with triton for the triton lane
 # The test files whose tests carry the triton marker, discovered from their sources by tests/pytest_policy.py.
 TRITON_INTERPRETER_TESTS = triton_test_files()
 TRITON_LANE_MARKERS = f"triton and {CPU_LANE_MARKERS}"

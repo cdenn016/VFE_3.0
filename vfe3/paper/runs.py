@@ -43,6 +43,7 @@ import dataclasses
 import glob
 import json
 import math
+import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -281,9 +282,20 @@ def resolve_run_paths(entries: Iterable[Any]) -> Tuple[List[Path], List[str]]:
 # Run folders by name
 # ----------------------------------------------------------------------------------------------
 
-# Where run folders are searched by name when a declared path no longer exists: the repository's run
-# tree and the archive (audit 2026-10-17 item 52). Relative roots resolve against the repository root.
-RUN_SEARCH_ROOTS: Tuple[str, ...] = ("vfe3_runs", "D:/DATA_KEEP")
+# Where run folders are searched when a declared path no longer exists: the repository's run tree, then
+# the archive folders listed in $VFE3_RUN_ARCHIVE (os.pathsep-separated). Archive locations differ per
+# machine and are not recorded in the repository (audit 2026-10-17 item 52). Relative roots resolve
+# against the repository root.
+RUN_ARCHIVE_ENV: str = "VFE3_RUN_ARCHIVE"
+
+
+def run_search_roots(env: Optional[Mapping[str, str]] = None) -> Tuple[str, ...]:
+    r"""``vfe3_runs``, then the folders listed in ``$VFE3_RUN_ARCHIVE``."""
+    raw = (os.environ if env is None else env).get(RUN_ARCHIVE_ENV, "")
+    return ("vfe3_runs", *(part.strip() for part in raw.split(os.pathsep) if part.strip()))
+
+
+RUN_SEARCH_ROOTS: Tuple[str, ...] = run_search_roots()
 RUN_SEARCH_DEPTH: int = 3                   # root/<name>, root/*/<name>, root/*/*/<name>
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -304,13 +316,14 @@ def find_run_folder(
     roots: Optional[Sequence[Union[str, Path]]] = None,
     depth: int = RUN_SEARCH_DEPTH,
 ) -> Path:
-    r"""The run directory ``entry`` names: its path when that is a run directory, else the unique folder
-    of the same name under ``roots``.
+    r"""The run directory ``entry`` names: its path when that is a run directory, else the same relative
+    path below one of ``roots``, else the unique folder of the same name under them.
 
     A relative ``entry`` resolves against ``base`` (the repository root by default, where every
     click-to-run driver lives), never the working directory. When that path is not a run directory
-    (:func:`is_run_dir`), the folder name is searched up to ``depth`` levels below each root of ``roots``
-    (:data:`RUN_SEARCH_ROOTS`; relative roots against ``base``), so a run moved into a dated archive folder
+    (:func:`is_run_dir`), a relative ``entry`` with folders in it is tried as a path below each root of ``roots``
+    (:data:`RUN_SEARCH_ROOTS`; relative roots against ``base``); if none holds it, the folder name is
+    searched up to ``depth`` levels below each root, so a run moved into a dated archive folder
     is still found. Raises :class:`RunFolderNotFound` when no run folder of that name exists and
     :class:`AmbiguousRunFolder` when several do (it never chooses between them). Which run a driver names
     is unchanged; only how the name resolves.
@@ -323,23 +336,29 @@ def find_run_folder(
     name = path.name
     if not name:
         raise RunFolderNotFound(f"{entry!r} names no folder")
-    searched: List[str] = []
+    searched = [Path(root) if Path(root).is_absolute() else anchor / Path(root)
+                for root in (RUN_SEARCH_ROOTS if roots is None else roots)]
+    present = [root_path for root_path in searched if root_path.is_dir()]
     found: Dict[str, Path] = {}
-    for root in (RUN_SEARCH_ROOTS if roots is None else roots):
-        root_path = Path(root) if Path(root).is_absolute() else anchor / Path(root)
-        searched.append(str(root_path))
-        if not root_path.is_dir():
-            continue
-        for level in range(int(depth)):
-            pattern = "/".join(["*"] * level + [glob.escape(name)])
-            for candidate in root_path.glob(pattern):
-                if is_run_dir(candidate):
-                    found.setdefault(str(candidate.resolve()).lower(), candidate)
+
+    def keep(candidate: Path) -> None:
+        if is_run_dir(candidate):
+            found.setdefault(str(candidate.resolve()).lower(), candidate)
+
+    if len(path.parts) > 1 and not path.is_absolute():       # an entry with folders, as a path below a root
+        for root_path in present:
+            keep(root_path / path)
+    if not found:                                            # the folder name, up to `depth` levels down
+        for root_path in present:
+            for level in range(int(depth)):
+                for candidate in root_path.glob("/".join(["*"] * level + [glob.escape(name)])):
+                    keep(candidate)
     if len(found) == 1:
         return next(iter(found.values()))
     if not found:
         raise RunFolderNotFound(f"{direct} is not a run directory and no run folder named {name!r} exists "
-                                f"under {searched} (depth {depth})")
+                                f"under {[str(p) for p in searched]} (depth {depth}); "
+                                f"archive folders come from ${RUN_ARCHIVE_ENV}")
     raise AmbiguousRunFolder(f"{len(found)} run folders are named {name!r}: "
                              f"{sorted(str(p) for p in found.values())}; name one by its full path")
 

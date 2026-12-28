@@ -9,7 +9,7 @@ records carry the same identity (both arms, its pass and point counts, its data 
 includes its runner) and the stage is skipped once its final row exists for every seed. The
 seeds of one (arm, d) train as one stacked batch, so each kernel launch serves all of them; stacked runs never
 exchange information. With ``device = "cuda"`` run it under the CUDA interpreter (``$CUDA_PYTHON``,
-``C:/anaconda/python.exe``); the n-gram references and synthetic sampling stay on the CPU.
+an interpreter with CUDA torch); the n-gram references and synthetic sampling stay on the CPU.
 """
 
 from __future__ import annotations
@@ -565,7 +565,7 @@ def main() -> None:
     torch.set_default_dtype(torch.float64)
     DEVICE = torch.device(CONFIG["device"])
     if DEVICE.type == "cuda" and not torch.cuda.is_available():
-        raise RuntimeError("device='cuda' but CUDA is unavailable: run under $CUDA_PYTHON (C:/anaconda/python.exe)")
+        raise RuntimeError("device='cuda' but CUDA is unavailable: run under $CUDA_PYTHON")
     tree = TreeSensor(8, DEVICE)
     if CONFIG["stage"] == "timing":
         run_timing(tree)

@@ -239,10 +239,10 @@ REF_2512_TEST_PPL: float = 25.12
 REF_2512_TEST_CE: float = math.log(REF_2512_TEST_PPL)
 
 # ================================================================================================
-# SELF-CONTAINED BASE CONFIGURATIONS (verbatim from archived reference runs so Colab needs no D:/)
+# SELF-CONTAINED BASE CONFIGURATIONS (verbatim from archived reference runs so Colab needs no run archive)
 # ================================================================================================
 
-# Verbatim from D:\DATA_KEEP\10-25-2026_Experiments\35.06_wikitext-103_K128_paper-arms\config.json
+# Verbatim from config.json of the archived run 35.06_wikitext-103_K128_paper-arms
 K128_PAPER_ARMS_BASE_RAW: Dict[str, Any] = {
     "vocab_size": 50257,
     "max_seq_len": 256,
@@ -441,7 +441,7 @@ K128_PAPER_ARMS_BASE_RAW: Dict[str, Any] = {
     "projected_factorization": "gram",
 }
 
-# Verbatim from D:\DATA_KEEP\25.12_wikitext-103_K192_block_glk_mlp_s6\config.json
+# Verbatim from config.json of the archived run 25.12_wikitext-103_K192_block_glk_mlp_s6
 K192_2512_BASE_RAW: Dict[str, Any] = {
     "vocab_size": 50257,
     "max_seq_len": 256,

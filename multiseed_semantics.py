@@ -24,7 +24,7 @@ import os
 CONFIG = {
     # One parent folder whose analyzed children are the seeds (the per-seed run dirs train_vfe3.py
     # writes with NUM_RUNS/SEEDS), or a list of two or more run directories. Edit before running.
-    "runs":                "D:/DATA_KEEP/<multi-seed run folder>",
+    "runs":                "vfe3_runs/<multi-seed run folder>",
     "out_dir":             None,          # None -> <parent>/multiseed_semantics
     "checkpoint":          None,          # None -> the checkpoint each analysis recorded
     "stability":           True,          # kNN Jaccard@10 and linear CKA between every pair of seeds

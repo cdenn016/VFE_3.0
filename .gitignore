@@ -17,6 +17,7 @@ vfe3_scaling_results/
 vfe3_policy_results/
 explainer_video/
 .claude/
+CLAUDE.local.md
 .codex/
 .verification/
 docs/

@@ -14,27 +14,28 @@ real logarithm by construction).
 (a Hugging Face model id, read from the local cache only), ``"transformer_lens"`` (a ``.pth`` file or a cached
 Hugging Face repository holding one), and ``"vfe"`` (a checkpoint, a map snapshot, or a ``map_snapshots``
 directory, whose last step is read; a snapshot carries no config, so its entry must give ``content_link_chart``).
-``name`` None takes the checkpoint's run directory name. Reports go to
-``vfe3_runs/transformer_geometry/<name>.json``; no run artifact is modified.
+A checkpoint source that is not a local path is read as ``<run folder>/<file>`` and its run folder is looked up
+in the run archive (:func:`vfe3.paper.runs.find_run_folder`). ``name`` None takes the checkpoint's run directory
+name. Reports go to ``vfe3_runs/transformer_geometry/<name>.json``; no run artifact is modified.
 """
 
 import os
 
-_TF_MATCHED = r"\\TRUENAS\old_2tb_data\VFE_3.0_Data\paper_arms\k128_paper_arms\base_protocol\tf_matched_total"
+_TF_MATCHED = "paper_arms/k128_paper_arms/base_protocol/tf_matched_total"
 
 CONFIG = {
     "models": (
         {"name": None, "kind": "baseline_checkpoint",
-         "source": _TF_MATCHED + r"\29.98_tf_matched_total_s6_d3\best_model.pt"},
+         "source": _TF_MATCHED + "/29.98_tf_matched_total_s6_d3/best_model.pt"},
         {"name": None, "kind": "baseline_checkpoint",
-         "source": _TF_MATCHED + r"\29.99_tf_matched_total_s23_d23\best_model.pt"},
+         "source": _TF_MATCHED + "/29.99_tf_matched_total_s23_d23/best_model.pt"},
         {"name": None, "kind": "baseline_checkpoint",
-         "source": _TF_MATCHED + r"\29.92_tf_matched_total_s54_d54\best_model.pt"},
+         "source": _TF_MATCHED + "/29.92_tf_matched_total_s54_d54/best_model.pt"},
         {"name": "gpt2", "kind": "hf_gpt2", "source": "gpt2"},
         {"name": "pythia-160m", "kind": "hf_gpt_neox", "source": "EleutherAI/pythia-160m"},
         {"name": "redwood-attn-only-2l", "kind": "transformer_lens", "source": "NeelNanda/redwood-attn-only-2l"},
         {"name": "25.12", "kind": "vfe",
-         "source": r"\\TRUENAS\old_2tb_data\VFE_3.0_Data\25.12_wikitext-103_K192_block_glk_mlp_s6\best_model.pt",
+         "source": "25.12_wikitext-103_K192_block_glk_mlp_s6/best_model.pt",
          "content_link_chart": None},              # None -> the checkpoint's config; required for a snapshot
     ),
     "threads": 8,                                  # CPU threads (at most 8 on this machine)
@@ -56,14 +57,22 @@ def main() -> None:
 
     import torch
 
+    from vfe3.paper.runs import find_run_folder
     from vfe3.posthoc.transformer_geometry import analyze_source, format_summary
 
     torch.set_num_threads(_THREADS)
     out_dir = Path(CONFIG["out_dir"]) if CONFIG["out_dir"] else Path(__file__).resolve().parent / "vfe3_runs" / "transformer_geometry"
     out_dir.mkdir(parents=True, exist_ok=True)
     for entry in CONFIG["models"]:
-        name = entry["name"] or Path(entry["source"]).parent.name
-        report = analyze_source(entry["kind"], entry["source"], content_link_chart=entry.get("content_link_chart"))
+        source = entry["source"]
+        if entry["kind"] in ("baseline_checkpoint", "vfe"):
+            root = Path(__file__).resolve().parent
+            path = root / source
+            if not path.exists():
+                path = find_run_folder(Path(source).parent, base=root) / path.name
+            source = str(path)
+        name = entry["name"] or Path(source).parent.name
+        report = analyze_source(entry["kind"], source, content_link_chart=entry.get("content_link_chart"))
         report["name"] = name
         out_path = out_dir / f"{name}.json"
         out_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
