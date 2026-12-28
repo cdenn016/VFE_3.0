@@ -1080,6 +1080,70 @@ better of the two comparator settings tried, an upper estimate of its advantage 
 comparator rather than a measurement of it. Mean-distance routing matches Gaussian-KL routing at
 61% of the wall time.
 
+### Local CPU post-hoc and benchmark results (December 26–27, 2026)
+
+All outputs below were generated on CPU (Ryzen 9 9900X, at most 8
+threads) without training, and are stored under `vfe3_runs/`.
+
+**`frame_capacity` full test split** (`wikitext-103` GPT-2 BPE, 8 layers, RoPE + ALiBi, $K=128$,
+$N=256$, stride 64, 280,541 targets / 4,381 windows per checkpoint, 3 seeds,
+`vfe3_runs/protocol_rescores/frame_capacity/frame_capacity_test_N256_s64_summary.json`):
+
+| Arm | Test CE (mean ± SD) | Test PPL (mean ± SD) | Val → Test shift | Paired $\Delta$Test CE [95% CI] |
+|---|---:|---:|---:|---:|
+| `learned_frames` | 3.5259 ± 0.0084 | 33.98 ± 0.29 | +0.0252 | Reference |
+| `identity_frames_type_bias` | 3.6990 ± 0.0096 | 40.41 ± 0.39 | +0.0333 | +0.1731 ± 0.0094 [+0.1328, +0.2135] |
+| `identity_frames` | 3.7251 ± 0.0087 | 41.48 ± 0.36 | +0.0337 | +0.1993 ± 0.0070 [+0.1692, +0.2293] |
+
+**Frequency-strata CE and ECE** (`paper_arms`, 3 seeds,
+`vfe3_runs/paper_arms_diagnostics/freq_strata_and_3037_lens.json`): learned frames improve every
+stratum over equal-capacity additive bias (rare 8.163 vs. 8.254, mid 6.696 vs. 6.889, frequent
+3.166 vs. 3.314), while `mean_distance` reaches slightly lower rare CE (8.093 vs. 8.163) and ECE
+(0.0072 vs. 0.0097; `evaluated` 0.0097).
+
+**Routing interventions (H6/H7)** (`head_routing_analysis.py`, 64 validation windows, 4,060
+targets, `vfe3_runs/head_routing/`): across all 3 `evaluated` seeds (`35.06`, `35.36`, `35.05`),
+top-$k$ truncation costs +2.089 ± 0.047 nats at $k=1$ (~21.6% mass), +1.042 ± 0.037 at $k=2$,
++0.321 ± 0.019 at $k=4$, +0.127 ± 0.002 at $k=8$, +0.057 ± 0.001 at $k=16$, and +0.023 ± 0.002 at
+$k=32$ (~86% mass), refuting sparse single-source selection (H6). On `mean_distance` seed 6
+(`35.25`), full 64-window CE is 3.6453 (vs. `35.06` 3.6555) despite inert heads in layers 0–2
+(`ablate_L0_h3` −0.0013, `ablate_L1_h3` +0.0020, `swap_L0_h1h2` +0.0005, `swap_L1_h2h3` +0.0011,
+`swap_L3_h2h3` +0.0005), matching the `kl_max` dead-router mechanism.
+
+**Role-wise frame interventions (F1–F4)** (`vfe3/frame_interventions.py`, 512 validation windows,
+`vfe3_runs/frame_interventions/`): across the 3 `evaluated` seeds, ablating F1 costs +0.070 ± 0.010
+nats, F2 +0.116 ± 0.010, F3 +2.98 ± 0.17, F4 +0.306 ± 0.015, and all frames identity +2.45 ± 0.20;
+on `25.12`, the costs are +0.026, +0.052, +1.102, +0.113, and +1.266. Because the channels are not
+additive (F3 alone exceeds the joint ablation in every `evaluated` seed), post-hoc ablation does not
+separate channel contributions to H1.
+
+**Semantic geometry** (`analyze_semantics.py`, `quick` preset, 3 `evaluated` seeds,
+`vfe3_runs/semantics/evaluated_3seed_summary.json`): canonical gauge frames $\log\hat U$ lead all
+views (field purity@10 0.804 ± 0.006, Google `3CosAdd - ONLY-B` +0.222 ± 0.015, SimLex-999 $\rho$
+0.373 ± 0.003, WordSim-353 $\rho$ 0.571 ± 0.013), followed by `decode η` (purity 0.725 ± 0.009,
+margin +0.187 ± 0.011), `μ (raw)` (0.659 ± 0.006, +0.038 ± 0.012), and `ξ ref. content`
+(0.615 ± 0.008, +0.026 ± 0.003). Group analogies reach 0.272 ± 0.021 vs. ONLY-B 0.142 ± 0.016,
+with a commutator ratio of 0.2537 ± 0.0006 (equal to the iid-Gaussian null $\sqrt{2/32}=0.250$,
+measured 0.2498 ± 0.0055). Prior covariance has $\mathrm{CV}(\operatorname{tr}\Sigma)=0.0807\pm0.0006$
+and $\rho(\log\det\Sigma,\log\text{count})=-0.775\pm0.005$, while `−Jeffreys` exceeds Euclidean
+`−‖Δμ‖` on SimLex-999 by +0.054 ± 0.006. The logit lens is clean on all 3 seeds (9.1–9.2 → 3.66–3.67
+nats, `max |Δlogit| = 0.000`). The `30.37` value of `CE = 29.803` was an analysis error and not a
+property of that checkpoint: its report was computed on CPU on 2026-10-20, before
+`vfe3/cpu_linalg.py` guarded against multi-threaded batched matrix inverses, which return wrong
+results without an error at $n\gtrsim160$. On four validation windows the code archived with the
+run gives 26.54 nats on 8 threads and 3.19 on 1, and current code gives 3.19, so the `contextual`
+section of that report should not be quoted.
+
+**Attention-map geometry probes** (`transformer_geometry_analysis.py`, float64,
+`vfe3_runs/transformer_geometry/`): standard transformers differ sharply on Culver's real-logarithm
+criterion for $I + \sum_h W_O^h W_V^h$ (`gpt2` 12/12 layers obstructed, 103/144 heads;
+`redwood-attn-only-2l` 2/2, 14/16; `tf_matched_total` 5/6 in all 3 seeds, 7–8/192 heads;
+parallel-residual `pythia-160m` 0/12 layers, 0/144 heads, all eigenvalues off $(-\infty,0]$).
+Stacked value maps $T$ are highly oblique in standard transformers (`cond(T)` median 1,412–13,910,
+$\lVert\Pi_h\rVert_2$ median 146–1,061, min angle 0.05°–0.61°), compared with VFE `25.12`
+(`cond(T)` 7.2, $\lVert\Pi_h\rVert_2$ 1.99, min angle 30.1°, and exponential link $e^{OT}$
+unobstructed in 8/8 layers by construction).
+
 The rule makes a clause undetermined, while still reporting its statistics, when a run it lists has
 no selected test value, a seed pair the plan registered (`paper_arms.seeds` in the manifest) has no
 run with one, or the clause arm's recorded data identity or evaluation protocol differs from the
@@ -1351,6 +1415,10 @@ setx VFE3_RUN_ARCHIVE "<folder holding the archived runs>"
 | [`paper_artifacts.py`](paper_artifacts.py) | Assembles the manuscript tables and figures from run directories, or from the manifest that `CONFIG["manifest"]` names; it refuses command-line arguments. |
 | [`multiseed_analysis.py`](multiseed_analysis.py) | Across-seed digest of an identical-config multi-seed run. |
 | [`posthoc_eval.py`](posthoc_eval.py) | Post-hoc analyses of one trained run, with no training. |
+| [`head_routing_analysis.py`](head_routing_analysis.py) | H6 top-$k$ routing truncation and H7 head-ablation/swap interventions on saved checkpoints, with no training (`vfe3/posthoc/head_routing.py`). |
+| [`transformer_geometry_analysis.py`](transformer_geometry_analysis.py) | Float64 Culver real-logarithm, oblique projector $\Pi_h$, and Gram-balance probes for standard transformers and chart-aware VFE links (`vfe3/posthoc/transformer_geometry.py`). |
+| [`rescore_protocol.py`](rescore_protocol.py) | Re-scores saved checkpoints on shared `(seq_len, eval_stride)` validation/test protocols with no training (`vfe3/protocol_rescore.py`). |
+| [`analyze_semantics.py`](analyze_semantics.py) | Semantic geometry battery (`μ`, `ξ`, `log Û`, `Σ`, `decode`, and contextual views) on one saved checkpoint (`vfe3/semantics/`). |
 | [`edge_holonomy_analysis.py`](edge_holonomy_analysis.py) | Triangle holonomy of the edge-dependent links of trained `content_link_edges` runs, with no training: per layer, the Frobenius defect of the edge loop $Q_{ijk}=E_{jk}E_{ik}^{-1}E_{ij}g_j$, which is the identity on the `"pure_gauge"` control (`vfe3/posthoc/edge_holonomy.py`). |
 | [`make_figures.py`](make_figures.py) | Regenerates eligible figures from a saved run. |
 | [`average_checkpoints.py`](average_checkpoints.py) | Scores the uniform average of two or more checkpoints of one run (for example `best_model.pt` and `final_model.pt`) on its validation and test streams under the run's protocol; writes `<run>/averaged_eval.json`, which names each input's step (`best_step` and `evaluated_step` of `summary.json` for `best_model.pt` and `final_model.pt`) and lists groups of bitwise-identical inputs, with a warning for each. |
@@ -1530,10 +1598,9 @@ classified.
 
 `docs/` holds the author's working records: daily change logs (`docs/<date>.md`), audit reports,
 investigation notes and implementation plans. The directory is gitignored, so these records are
-local and are not committed; some earlier ones were force-added and remain in the repository. A
-`docs/` file that this README or a code comment cites may therefore be absent from a clone. This
-README, the field comments of `vfe3/config.py` and the module docstrings are the maintained
-reference.
+local and are not committed. A `docs/` file that this README or a code comment cites is therefore
+absent from a clone. This README, the field comments of `vfe3/config.py` and the module
+docstrings are the maintained reference.
 
 ## Outputs and diagnostics
 
