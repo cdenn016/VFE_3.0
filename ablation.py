@@ -251,7 +251,7 @@ CONFIG: Dict[str, Any] = {
     # One sweep name, or None -> every sweep in SWEEP_ORDER.
     # New attention suite: "new_attention_features" (3 arms x NEW_ATTENTION_SEEDS).
     # Smaller subset: "relational_features".
-    "sweep":       "frame_capacity",   # three arms x three paired model/data seeds; None uses SWEEP_ORDER
+    "sweep":       None,   # three arms x three paired model/data seeds; None uses SWEEP_ORDER
 
 
     # 'auto' picks CUDA when present (the RTX 5090), else CPU.
@@ -335,7 +335,7 @@ fully_gauge_covariant = False
 # as a config error, except in a sweep that declares "leaves_exact_route" (exact_route_components). The exact_route_*
 # sweeps carry these settings in their own 'requires', so they run on the route with this switch either way.
 # Implies fully_gauge_covariant when phi_frame_condition_max is None. False: the baseline as written.
-principled_exact_route = False
+principled_exact_route = True
 
 
 BASELINE_CONFIG: Dict[str, Any] = dict(
@@ -346,20 +346,20 @@ BASELINE_CONFIG: Dict[str, Any] = dict(
 
     vocab_size                       = 50257,   # (gpt2 50257 / cl100k 100277 / word 267735)
                                                                   
-    embed_dim                        = 128,                  # K, total belief dim (must be divisible by n_heads)
-    n_heads                          = 4,                   # = number of irrep blocks (alibi priors require this)
+    embed_dim                        = 64,                  # K, total belief dim (must be divisible by n_heads)
+    n_heads                          = 2,                   # = number of irrep blocks (alibi priors require this)
     
     max_seq_len                      = 128,                 # N, context length
-    eval_stride                      = 32,
+    eval_stride                      = 64,
     
     batch_size                       = 64,
     max_steps                        = 15000,
-     
-       
-    n_layers                         = 4,                   # L, number of blocks
+    
+    n_layers                         = 1,                   # L, number of blocks
     n_e_steps                        = 1,                   # T, E-step inner iterations
 
     warmup_steps                     = 250,         # int >= 0: linear warmup steps before the cosine decay
+    
     #################################
     #         Misc/Logging
     #################################
@@ -393,7 +393,7 @@ BASELINE_CONFIG: Dict[str, Any] = dict(
             
     encode_mode                      = "per_token",   # "per_token" | "per_token_additive" (additive only when phi carries no position)
     
-    relational_routing               = "gaussian_kl",           # "gaussian_kl" | "noisy_query" | "noisy_key" | "mean_distance" (noisy_key: kernel readout, temperature 1)
+    relational_routing               = "noisy_key",           # "gaussian_kl" | "noisy_query" | "noisy_key" | "mean_distance" (noisy_key: kernel readout, temperature 1)
     relational_receiver_measurement  = "inverse",    # "inverse" O'^-1, the dual measurement (VFE3Config default) | "adjoint" O'^T (projected_gradient only)
     relational_receiver_update       = "closed_form",     # closed_form_profiled      # "closed_form" (exact frozen-context update) | "closed_form_profiled" (state-dependent alpha: the profiled stationary point) | "euler" (Fisher step-projected_gradient only)
        
@@ -441,7 +441,7 @@ BASELINE_CONFIG: Dict[str, Any] = dict(
     block_memory_regime_beta         = 1.0,            # beta >= 0: trust in the carried regime belief, prior pi_b (w T)_b^beta (0 = shared prior)
     block_memory_regime_stay         = 0.9,            # initial stay probability s in (0, 1) of the transition T
     block_memory_tile_mib            = 1024,           # cue_result_memory only: int >= 1 (MiB), one exact-posterior tile; same result at every budget, larger = fewer kernels and more transient memory (32 = CPU-safe default)
-    block_memory_triton              = False,          # True | False: cue_result_memory on gaussian_frame_diagonal, rank 1..4: fused Triton kernels on CUDA (CPU runs torch either way)
+    block_memory_triton              = True,          # True | False: cue_result_memory on gaussian_frame_diagonal, rank 1..4: fused Triton kernels on CUDA (CPU runs torch either way)
     
     block_mlp_expansion              = 8,               # K*block_mlp_expansion = number of templates
     block_mlp_template_init_variance = 10.0,            # initial template variance lambda_0 > 0 (absolute init only) 
@@ -620,6 +620,9 @@ BASELINE_CONFIG: Dict[str, Any] = dict(
     relational_tile_mib              = 512,          # int >= 1 (MiB): scorer and routed-spread tile budget; larger dispatches fewer kernels, more transient memory (A/B on CUDA before raising)
     phi_frame_condition_max          = 20,         # None (off) | kappa_max > 1, e.g. 20 or 1e4: after each step bound cond_2(U_i) <= kappa_max (adamw; block_glk/block_glmc/block_sl; inert for block_so/block_co/so_n/su_n)
     
+    phi_type_dropout                 = 0.0,       # float in [0, 1): training-only type-level frame dropout, each type per sequence reads the identity frame with prob p_v (0.0 = off)
+    phi_type_dropout_freq_scale      = 1e-05,     # None (uniform p_v = phi_type_dropout) | f0 > 0: p_v = phi_type_dropout * f0 / (f0 + pi_v), sparing frequent types (needs decode_unigram_prior)
+    
     frame_pair_escalation_tol        = None,         # None (off) | tol, e.g. 1e-4: redo ill-conditioned frame pairs in fp64 (costly)
     decode_ranking_fp64_escalation   = False, 
     decode_logits_amp                = True,         # True | False: linear decode with amp_dtype set only: logits matmul under amp_dtype (CE stays fp32)
@@ -660,9 +663,9 @@ BASELINE_CONFIG: Dict[str, Any] = dict(
 SWEEP_ORDER: List[str] = [
 
    
-   # "m_phi_lr",
-  # "m_p_mu_lr",  
-    #"m_p_sigma_lr",
+    "m_phi_lr",
+   "m_p_mu_lr",  
+    "m_p_sigma_lr",
        
   # "m_table_fisher_lr",
    
@@ -701,7 +704,6 @@ SWEEP_ORDER: List[str] = [
    
  # "warmup_steps", 
  
-   "frame_capacity",   #TODO
   
    
     

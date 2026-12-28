@@ -5,9 +5,9 @@ This is the active gauge-theoretic VFE transformer codebase (import package `vfe
 ## Running and testing
 
 - Entrypoints are click-to-run: edit the configuration dictionary at the top of the script (`train_vfe3.py`, `ablation.py`, `scaling.py`, `make_figures.py`) and run it directly. There is no CLI configuration. The dictionaries hold the user's live settings; do not change them unless asked.
-- Torch work uses `C:/anaconda/python.exe` (`$CUDA_PYTHON`). Bare `python` has CPU-only torch.
+- Torch work uses `C:/anaconda/python.exe` (`$CUDA_PYTHON`, name historical). The development machine has no NVIDIA GPU (since 2026-12-09), so this interpreter's cu128 torch also runs on CPU; bare `python` has a CPU-only torch with a different package set.
 - The CPU lanes run through `run_cpu_tests.py`, which sets `VFE3_TEST_DEVICE=cpu`, hides CUDA, pins one thread per worker, and runs workers in parallel. For focused checks, run the relevant files under `tests/` directly.
-- GPU tests need both the CUDA interpreter and `VFE3_TEST_DEVICE=cuda`; `check_gpu_tests.py` sets this up.
+- GPU tests need a CUDA device plus `VFE3_TEST_DEVICE=cuda`; `check_gpu_tests.py` sets this up. They cannot run on the current machine: keep them and the CUDA code paths intact, and report GPU lanes as not run rather than passed.
 - Tests take their configuration from `tests/profiles.py` (`test_config`, `tiny_config`, `config_values`), never from `vfe3/config.py` defaults. A new config field needs an explicit test baseline value there; `tests/test_config_isolation.py` reports omissions.
 
 ## Conventions

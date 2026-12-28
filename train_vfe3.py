@@ -131,13 +131,13 @@ config = dict(
     embed_dim                        = 192,                  # K, total belief dim (must be divisible by n_heads)
     n_heads                          = 6,                   # = number of irrep blocks (alibi priors require this)
     
-    max_seq_len                      = 256,                 # N, context length
-    eval_stride                      = 64,                  # None (disjoint windows) | int in [1, max_seq_len]: held-out windows score their last eval_stride targets
+    max_seq_len                      = 512,                 # N, context length
+    eval_stride                      = 128,                 # None (disjoint windows) | int in [1, max_seq_len]: held-out windows score their last eval_stride targets
     
-    batch_size                       = 32,
-    max_steps                        = 120000,
+    batch_size                       = 8,
+    max_steps                        = 30000,
     
-    n_layers                         = 8,                   # L, number of blocks
+    n_layers                         = 10,                   # L, number of blocks
     n_e_steps                        = 1,                   # T, E-step inner iterations
 
     warmup_steps                     = 250,         # int >= 0: linear warmup steps before the cosine decay
@@ -146,9 +146,9 @@ config = dict(
     #         Misc/Logging
     #################################
 
-    log_interval                     = 2500,       # console log every N steps (0 = off)
-    eval_interval                    = 15000,      # periodic validation every N steps (0 = off)
-    checkpoint_interval              = 60000,     # save a resumable checkpoint every N steps (0 = off) 
+    log_interval                     = 1000,       # console log every N steps (0 = off)
+    eval_interval                    = 3000,      # periodic validation every N steps (0 = off)
+    checkpoint_interval              = 15000,     # save a resumable checkpoint every N steps (0 = off) 
    
     checkpoint_keep_last             = 1,        # None (keep every checkpoint) | int >= 1 (keep the newest N)
     checkpoint_at_end                = True,     # True | False (also save a resumable checkpoint after the last step)
@@ -173,37 +173,38 @@ config = dict(
                                                                 # "moment_matched" (kernel: exact moment-matched; minimal_agent: CAVI posterior) 
                                                                  # "spread_corrected" (minimal_agent mean_field: plus the label spread)
             
-    encode_mode                      = "per_token",   # "per_token" | "per_token_additive" (additive only when phi carries no position)
+    encode_mode                      = "per_token",       # "per_token" | "per_token_additive" (additive only when phi carries no position)
     
-    relational_routing               = "gaussian_kl",           # "gaussian_kl" | "noisy_query" | "noisy_key" | "mean_distance" (noisy_key: kernel readout, temperature 1)
-    relational_receiver_measurement  = "inverse",    # "inverse" O'^-1, the dual measurement (VFE3Config default) | "adjoint" O'^T (projected_gradient only)
-    relational_receiver_update       = "closed_form",     # closed_form_profiled      # "closed_form" (exact frozen-context update) | "closed_form_profiled" (state-dependent alpha: the profiled stationary point) | "euler" (Fisher step-projected_gradient only)
+    relational_routing               = "noisy_key",       # "gaussian_kl" | "noisy_query" | "noisy_key" | "mean_distance" (noisy_key: kernel readout, temperature 1)
+    relational_receiver_measurement  = "inverse",         # "inverse" O'^-1, the dual measurement (VFE3Config default) | "adjoint" O'^T (projected_gradient only)
+    relational_receiver_update       = "closed_form",     # closed_form_profiled # "closed_form" (exact frozen-context update) | "closed_form_profiled" (state-dependent alpha: the profiled stationary point) | "euler" (Fisher step-projected_gradient only)
        
-    predictive_readout               = "kernel",         # "kernel" | "minimal_agent" (projected_predictive only)
-    minimal_agent_inference          = "mean_field",            # "exact" | "mean_field" (minimal_agent only)
-    minimal_agent_cavi_steps         = 1,                       # mean_field only: coordinate-ascent sweeps (1 = labels at the input moments)
+    predictive_readout               = "kernel",          # "kernel" | "minimal_agent" (projected_predictive only)
+    minimal_agent_inference          = "mean_field",      # "exact" | "mean_field" (minimal_agent only)
+    minimal_agent_cavi_steps         = 1,                 # mean_field only: coordinate-ascent sweeps (1 = labels at the input moments)
    
     block_coordinates                = "local",       # "local" | "reference" (LN and MLP applied as U Phi(U^-1 .))
     decode_coordinates               = "local",       # "local" | "reference" (reference: decode_mode "linear" | "diagonal_chunked" | "full_chunked")
              
     minimal_agent_channel_noise      = 1.0,         # initial channel noise n_h > 0
-    relational_key_noise             = 1,         # relational_routing="noisy_key" only: initial per-head key noise n_h > 0 (learned; routes at temperature 1)
+    relational_key_noise             = 1,           # relational_routing="noisy_key" only: initial per-head key noise n_h > 0 (learned; routes at temperature 1)
     predictive_covariance_floor      = 1e-4,        # moment_matched / spread_corrected only: f, the floor's scale (floor_mode "prior": f * Sigma_p, reference-invariant; "relative": f tr(C)/K U U^T)
     predictive_covariance_ceiling    = None,        # None (off) | c > floor, e.g. 100: Loewner ceiling Sigma^+ <= c * Sigma_p (a clamp; counted in metrics.csv)
      
     relational_receiver_damping      = 1.0,         # closed_form only: rho in (0, 1]; 1 = the frozen minimizer    
     relational_receiver_noise        = 1.0,         # channel floor nu I_d, nu > 0 (projected_gradient only)
      
-    tie_comparison_maps              = False,           # S_K := S_Q (kernel readout): D_ii = 0, flat-alignment routing
-    decode_second_order              = False,         # linear decode, diagonal family, local coords: train on CE(mu) + 1/2 tr(Sigma Cov_p(w)); pushes Sigma to its floor, ablation arm first
+    tie_comparison_maps              = False,       # S_K := S_Q (kernel readout): D_ii = 0, flat-alignment routing
+    decode_second_order              = False,       # linear decode, diagonal family, local coords: train on CE(mu) + 1/2 tr(Sigma Cov_p(w)); pushes Sigma to its floor, ablation arm first
     
-    attention_residual               = True,      #ignored with minimal_agent
+    attention_residual               = True,        # ignored with minimal_agent
+    
     #################################
     #     Optional Block MLP        #
     #################################
     
     use_block_mlp                    = True,
-    block_mlp_tie_layers             = False,          # True | False: one block MLP shared by every layer (depth as time; labels persist across layers)
+    block_mlp_tie_layers             = True,          # True | False: one block MLP shared by every layer (depth as time; labels persist across layers)
     per_type_hidden_bias             = False,          # per-type (V x n_gen) bias on the MLP hidden layer; coordinate MLP, projected route
      
     block_mlp_activation             = "gelu",         # "gelu" | "silu" | "relu" (not read by gaussian_template / prototype_agents)   
@@ -211,16 +212,17 @@ config = dict(
     block_mlp_covariance             = "passthrough",   # "passthrough" | "posterior" (prototype_agents; required by cue_result_memory) | "delta_full" (block norm "none"/"layernorm", no post-norm)  | gaussian_template: "passthrough" only
     
       
-    block_mlp_inference              = "mean_field",   # "mean_field" | "exact" (prototype_agents only)
+    block_mlp_inference              = "exact",   # "mean_field" | "exact" (prototype_agents only)
     block_mlp_template_init          = "working_variance",      # "absolute" | "working_variance" (lambda_0, nu from one batch; prototype_agents and cue_result_memory)
-    block_memory_regime_transition   = "off",          # "off" | "sticky" | "learned": carry the regime belief through depth (cue_result_memory with block_mlp_tie_layers)
+    block_memory_regime_transition   = "sticky",          # "off" | "sticky" | "learned": carry the regime belief through depth (cue_result_memory with block_mlp_tie_layers)
     
     block_mlp_cavi_steps             = 1,              # mean_field only: coordinate-ascent sweeps (1 = labels at the input moments)
     block_mlp_em_weight              = 0.0,            # prototype_agents only: EM M-step term on the templates (nu, lambda, pi); 0 = off
-    block_memory_regression_rank     = 2,              # cue_result_memory only: None (dense F_a = I + D_a; M K^2 per bank, ~10x slower) | int r in [1, K] (F_a = I + U_a V_a^T; 2 is the smallest rank that rotates or reverses a plane)
+    
+    block_memory_regression_rank     = 1,              # cue_result_memory only: None (dense F_a = I + D_a; M K^2 per bank, ~10x slower) | int r in [1, K] (F_a = I + U_a V_a^T; 2 is the smallest rank that rotates or reverses a plane)
     block_memory_result_noise_ratio  = 0.01,           # cue_result_memory only: initial result noise Q_a / L_a > 0
     
-    block_memory_regime_beta         = 1.0,            # beta >= 0: trust in the carried regime belief, prior pi_b (w T)_b^beta (0 = shared prior)
+    block_memory_regime_beta         = 1,            # beta >= 0: trust in the carried regime belief, prior pi_b (w T)_b^beta (0 = shared prior)
     block_memory_regime_stay         = 0.9,            # initial stay probability s in (0, 1) of the transition T
     block_memory_tile_mib            = 1024,           # cue_result_memory only: int >= 1 (MiB), one exact-posterior tile; same result at every budget, larger = fewer kernels and more transient memory (32 = CPU-safe default)
     block_memory_triton              = True,          # True | False: cue_result_memory on gaussian_frame_diagonal, rank 1..4: fused Triton kernels on CUDA (CPU runs torch either way)
@@ -381,7 +383,7 @@ config = dict(
     #################################
     #   Numerics/Speed
     #################################
-    weight_ema_decay                 = 0.9998,         # None (off) | float in (0, 1): EMA of the trainable weights, scored at every eval and at the end
+    weight_ema_decay                 = None,         # None (off) | float in (0, 1): EMA of the trainable weights, scored at every eval and at the end
     weight_ema_start_frac            = 0.5,          # float in [0, 1]: the EMA starts at this fraction of max_steps
     weight_ema_update_interval       = 1,            # int >= 1: accepted updates between EMA updates (decay d^k per update)
     weight_ema_device                = "same",       # "same" (shadow on the parameters' device) | "cpu" (host memory; pair with interval > 1)
@@ -400,8 +402,9 @@ config = dict(
     
     pair_kl_gemm_tol                 = None,         # None (off) | nats, e.g. 1e-3: rescore pair-KL GEMM slices whose error estimate exceeds it (~+45% step at K=128) 
     relational_tile_mib              = 512,          # int >= 1 (MiB): scorer and routed-spread tile budget; larger dispatches fewer kernels, more transient memory (A/B on CUDA before raising)
-    phi_frame_condition_max          = 20,         # None (off) | kappa_max > 1, e.g. 20 or 1e4: after each step bound cond_2(U_i) <= kappa_max (adamw; block_glk/block_glmc/block_sl; inert for block_so/block_co/so_n/su_n)
-    phi_type_dropout                 = 0.1,       # float in [0, 1): training-only type-level frame dropout, each type per sequence reads the identity frame with prob p_v (0.0 = off)
+    phi_frame_condition_max          = 20,           # None (off) | kappa_max > 1, e.g. 20 or 1e4: after each step bound cond_2(U_i) <= kappa_max (adamw; block_glk/block_glmc/block_sl; inert for block_so/block_co/so_n/su_n)
+    
+    phi_type_dropout                 = 0.0,       # float in [0, 1): training-only type-level frame dropout, each type per sequence reads the identity frame with prob p_v (0.0 = off)
     phi_type_dropout_freq_scale      = 1e-05,     # None (uniform p_v = phi_type_dropout) | f0 > 0: p_v = phi_type_dropout * f0 / (f0 + pi_v), sparing frequent types (needs decode_unigram_prior)
     
     frame_pair_escalation_tol        = None,         # None (off) | tol, e.g. 1e-4: redo ill-conditioned frame pairs in fp64 (costly)
