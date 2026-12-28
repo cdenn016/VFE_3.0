@@ -47,7 +47,7 @@ toggle that mattered shows as a reproduction mismatch.
 import os
 
 CONFIG = {
-    "run_dir":                    "D:/DATA_KEEP/31.04_wikitext-103_K256_4-layer_noHM",
+    "run_dir":                    "31.04_wikitext-103_K256_4-layer_noHM",
     "out_dir":                    None,          # None -> <run_dir>/posthoc
     "device":                     "auto",        # "auto" -> cuda when available, else cpu
     "precision":                  "run",         # "run": the run's amp dtype on CUDA (fp32 on CPU); "fp32"
@@ -99,7 +99,7 @@ def main() -> None:
     from vfe3.paper.runs import find_run_folder
 
     # click-to-run: no command-line configuration. The entry resolves against this folder, else by its
-    # folder name under vfe3_runs and D:/DATA_KEEP (audit 2026-10-17 item 52).
+    # folder name under vfe3_runs and $VFE3_RUN_ARCHIVE (audit 2026-10-17 item 52).
     run_dir = find_run_folder(CONFIG["run_dir"], base=Path(__file__).resolve().parent)
     torch.set_num_threads(_THREADS)
     fields = {key: value for key, value in CONFIG.items() if key not in ("run_dir", "out_dir", "threads")}

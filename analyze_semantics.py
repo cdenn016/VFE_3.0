@@ -32,7 +32,7 @@ BLAS/OpenMP pools honor them; ``analyze_run`` additionally pins torch and the po
 import os
 
 CONFIG = {
-    "run_dir":             "D:/DATA_KEEP/30.14_wikitext-103_K160_n=256_6-layer",
+    "run_dir":             "30.14_wikitext-103_K160_n=256_6-layer",
     "out_dir":             None,          # None -> <run_dir>/semantics
     "checkpoint":          "best_model.pt",
     "preset":              "full",        # "full" | "quick" (vfe3.semantics.report.PRESETS)
@@ -65,9 +65,13 @@ os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 
 
 def main() -> None:
+    from pathlib import Path
+
+    from vfe3.paper.runs import find_run_folder
     from vfe3.semantics.report import analyze_run
 
-    run_dir = CONFIG["run_dir"]                     # click-to-run: no command-line configuration
+    # click-to-run: no command-line configuration. A folder name is looked up in the run archive.
+    run_dir = find_run_folder(CONFIG["run_dir"], base=Path(__file__).resolve().parent)
     options = {key: value for key, value in CONFIG.items() if key not in ("run_dir", "out_dir", "checkpoint")}
     options.update(OVERRIDES)
     options["threads"] = _THREADS

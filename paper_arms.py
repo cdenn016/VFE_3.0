@@ -218,14 +218,14 @@ CONFIG: Dict[str, Any] = {
                                            # 3e-3 is the validation choice of the October 6 sweep
 }
 
-# Archived runs live under D:/DATA_KEEP/<date>_experiments/ (paths checked 2026-10-17); a base whose
-# directory is gone is reported unavailable by main(), which plans the other selected bases.
+# A bare run-folder name is looked up under vfe3_runs and the folders of $VFE3_RUN_ARCHIVE; a base whose
+# directory is not found is reported unavailable by main(), which plans the other selected bases.
 BASES: Dict[str, str] = {
     
     # K=192, 8 layers, 6 heads, diagonal family with GL(K) frames, ALiBi prior with comparison-invariant RoPE,
     # chunked diagonal decoder, attention residual, coordinate block MLP, no stored-covariance decay,
     # 120,000 steps (25.12 test PPL; best run as of 2026-10-25).
-    "k192_glk_mlp": "D:/DATA_KEEP/25.12_wikitext-103_K192_block_glk_mlp_s6",
+    "k192_glk_mlp": "25.12_wikitext-103_K192_block_glk_mlp_s6",
     
     # The 25.12 configuration at K=128 (four heads) for one epoch: 15,000 steps, eval every 3,000 (33.57 test PPL).
     "k128_glk_mlp_1ep": "vfe3_runs/33.57_wikitext-103_K128_block_glk_mlp_s6",
@@ -239,13 +239,13 @@ BASES: Dict[str, str] = {
     
     # K=128 exponential chart, 6 layers, RoPE, chunked diagonal decoder, no attention residual,
     # 120,000 steps (32.65 test PPL).
-    "k128_diag_chunked": "D:/DATA_KEEP/10-10-2026_experiments/32.65_wikitext-103_K128_diag-chunked_exp",
+    "k128_diag_chunked": "32.65_wikitext-103_K128_diag-chunked_exp",
     # The earlier evaluated K=128 exponential-chart run (34.48 test PPL, linear decoder, 4 layers).
-    "k128_exp":  "D:/DATA_KEEP/10-10-2026_experiments/34.48_wikitext-103_K128_linear-exp",
+    "k128_exp":  "34.48_wikitext-103_K128_linear-exp",
     # Bases of the earlier study (not paper results).
-    "diag_K128": "D:/DATA_KEEP/9-2026_Older_Experiments/39.77_wikitext-103_K128_n=128",
-    "diag_K64":  "D:/DATA_KEEP/9-2026_Older_Experiments/52.91_wikitext-103_K64_n=128_4-layers",
-    # Not found on this machine on 2026-10-17 (neither here nor under D:/DATA_KEEP).
+    "diag_K128": "39.77_wikitext-103_K128_n=128",
+    "diag_K64":  "52.91_wikitext-103_K64_n=128_4-layers",
+    # Not found on 2026-10-17 or 2026-12-28.
     "full_K64":  "vfe3_runs/Full_Gaussian_mom-match_Template_routing/"
                  "55.07_wikitext-103_K64_moment_matched_noAtnnRes",
 }
@@ -833,7 +833,7 @@ def load_base(name: str, path: Union[str, Path]) -> Base:
 
     from vfe3.paper.runs import AmbiguousRunFolder, RunFolderNotFound, find_run_folder
 
-    # The entry resolves against this folder, else by its folder name under vfe3_runs and D:/DATA_KEEP
+    # The entry resolves against this folder, else by its folder name under vfe3_runs and $VFE3_RUN_ARCHIVE
     # (audit 2026-10-17 item 52); a missing or ambiguous name leaves the base unavailable.
     try:
         run_dir = find_run_folder(path, base=ROOT)

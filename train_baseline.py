@@ -75,8 +75,8 @@ from vfe3.train import evaluate, train
 
 # The VFE base runs of the M2 arms (config.json is read from each directory).
 BASE_PRESETS: Dict[str, str] = {
-    "diag_K128": "D:/DATA_KEEP/39.77_wikitext-103_K128_n=128",
-    "diag_K64":  "D:/DATA_KEEP/52.91_wikitext-103_K64_n=128",
+    "diag_K128": "39.77_wikitext-103_K128_n=128",
+    "diag_K64":  "52.91_wikitext-103_K64_n=128",
     "full_K64":  "vfe3_runs/Full_Gaussian_mom-match_Template_routing/55.07_wikitext-103_K64_moment_matched_noAtnnRes",
     # 34.48 test PPL: K=128, 4 heads of 32, 4 layers, exponential content chart, 150,000 steps (614.4M
     # tokens), context 128, stride 32, batch 32, model seed 6, data seed 3, bf16, fp32 matmul "highest".
@@ -134,7 +134,7 @@ def resolve_base_dir(base: str) -> Path:
 
     A relative path resolves against this script's folder (as ``paper_arms`` does), not the working
     directory; a path that no longer exists is looked up by its folder name under ``vfe3_runs`` and
-    ``D:/DATA_KEEP`` (:func:`vfe3.paper.runs.find_run_folder`, audit 2026-10-17 item 52). Raises
+    ``$VFE3_RUN_ARCHIVE`` (:func:`vfe3.paper.runs.find_run_folder`, audit 2026-10-17 item 52). Raises
     :class:`BaseUnavailableError` when no unique run folder is found.
     """
     from vfe3.paper.runs import AmbiguousRunFolder, RunFolderNotFound, find_run_folder

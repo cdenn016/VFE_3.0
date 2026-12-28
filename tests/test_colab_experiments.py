@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 import colab_experiments as ce
+from vfe3.paper.runs import RUN_SEARCH_ROOTS, AmbiguousRunFolder, RunFolderNotFound, find_run_folder
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -142,15 +143,13 @@ def test_embedded_base_configs_valid_and_match_archives_if_present() -> None:
     cfg192 = ce.load_k192_base_cfg()
     assert (cfg192.embed_dim, cfg192.n_heads, cfg192.n_layers, cfg192.max_steps) == (192, 6, 8, 120000)
 
-    archive_128 = Path(r"D:\DATA_KEEP\10-25-2026_Experiments\35.06_wikitext-103_K128_paper-arms\config.json")
-    if archive_128.is_file():
-        expected = json.loads(archive_128.read_text(encoding="utf-8"))["config"]
-        assert ce.K128_PAPER_ARMS_BASE_RAW == expected
-
-    archive_192 = Path(r"D:\DATA_KEEP\25.12_wikitext-103_K192_block_glk_mlp_s6\config.json")
-    if archive_192.is_file():
-        expected = json.loads(archive_192.read_text(encoding="utf-8"))["config"]
-        assert ce.K192_2512_BASE_RAW == expected
+    for name, raw in (("35.06_wikitext-103_K128_paper-arms", ce.K128_PAPER_ARMS_BASE_RAW),
+                      ("25.12_wikitext-103_K192_block_glk_mlp_s6", ce.K192_2512_BASE_RAW)):
+        try:                                     # archive folders only ($VFE3_RUN_ARCHIVE), not vfe3_runs
+            archive = find_run_folder(name, roots=RUN_SEARCH_ROOTS[1:]) / "config.json"
+        except (RunFolderNotFound, AmbiguousRunFolder):
+            continue
+        assert raw == json.loads(archive.read_text(encoding="utf-8"))["config"]
 
 
 def test_all_training_suites_build_and_validate_configs() -> None:

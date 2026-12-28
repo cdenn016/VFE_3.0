@@ -46,7 +46,7 @@ CONFIG = {
     "arms": {
         # Row labels of tab:placeholder_main_results; fill each list with the run dirs of every seed.
         "Evaluated: learned frames, decayed stored covariance": {
-            "group": _RETRAINING, "runs": ["D:/DATA_KEEP/31.04_wikitext-103_K256_4-layer_noHM"]},
+            "group": _RETRAINING, "runs": ["31.04_wikitext-103_K256_4-layer_noHM"]},
         "Learned frames, stored covariance without decay": {"group": _RETRAINING, "runs": []},
         "Identity frames, decayed stored covariance": {"group": _RETRAINING, "runs": []},
         "Identity frames, stored covariance without decay": {"group": _RETRAINING, "runs": []},
@@ -79,7 +79,7 @@ CONFIG = {
         "Gaussian attention": {"group": _WORD_LEVEL, "runs": []},
         "Conventional transformer, matched": {"group": _WORD_LEVEL, "runs": []},
     },
-    "evaluated_run":              "D:/DATA_KEEP/31.04_wikitext-103_K256_4-layer_noHM",
+    "evaluated_run":              "31.04_wikitext-103_K256_4-layer_noHM",
     "final_run":                  None,          # None -> the resources table's second column is pending
     "numerics_run":               None,          # None -> the evaluated run
     "scaling":                    {"K": [], "depth": []},

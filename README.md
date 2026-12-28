@@ -1002,7 +1002,7 @@ test perplexities of that table fall under the caveat above.
 
 | | |
 |---|---|
-| Run | `D:/DATA_KEEP/25.12_wikitext-103_K192_block_glk_mlp_s6` |
+| Run | `25.12_wikitext-103_K192_block_glk_mlp_s6` |
 | **Test perplexity** | **25.12** (CE 3.224 nats) |
 | Validation perplexity | 24.53 (CE 3.200 nats, step 120,000; the best checkpoint is the final one) |
 | Width, heads, layers, context | 192, 6 of width 32, 8, 256 |
@@ -1329,9 +1329,16 @@ near the top of the selected script, then run it directly:
 python train_vfe3.py
 ```
 
-Use a CUDA-enabled PyTorch environment for GPU training. On the author's workstation
-this is `C:/anaconda/python.exe`; bare `python` resolves to a CPU-only installation.
-The launcher checks CUDA availability, so the wrong interpreter can select CPU.
+Use a CUDA-enabled PyTorch environment for GPU training. The launcher checks CUDA availability,
+so an interpreter with CPU-only torch selects CPU.
+
+Scripts that read an archived run name its folder. The folder is looked up under `vfe3_runs/` and
+then under the directories listed in the environment variable set below (separate several with `;`
+on Windows and `:` elsewhere). Archive locations are not recorded in the repository.
+
+```powershell
+setx VFE3_RUN_ARCHIVE "<folder holding the archived runs>"
+```
 
 | Entrypoint | Scope |
 |---|---|
@@ -1483,7 +1490,7 @@ those files under the bare CPU interpreter, which has no triton on the author's 
 not exercised the kernels. The CPU lanes run through `run_cpu_tests.py`, which hides CUDA, pins
 one thread per worker and runs the worker lanes in parallel; when the launching interpreter lacks
 triton, a final serial lane runs the Triton-interpreter tests under `$CUDA_PYTHON`
-(`C:/anaconda/python.exe` by default), and the runner refuses to start when no interpreter with
+(the launching interpreter if unset), and the runner refuses to start when no interpreter with
 triton is available unless that is explicitly allowed. Those tests carry the `triton` marker,
 which `tests/pytest_policy.py` puts on every test of a file whose source runs the Triton
 interpreter or tests for triton, so a new file of that kind needs no registration. A lane whose
