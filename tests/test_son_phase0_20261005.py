@@ -7,7 +7,9 @@ Pins, on CPU at tiny size:
   predictive routes rewritten October 12, 2026, same build, for the prior-anchored covariance floor f Sigma_p of
   audit 2026-10-12 T5, which changes only their moment-matched sigma and the full route's loss and gradients;
   the gradient routes rewritten October 12, 2026, same build, for the removal of the ambient_alignment receiver
-  law and of the constant alpha form of the test baseline) (block_glk K=4 H=2 and so_n
+  law and of the constant alpha form of the test baseline; the phi_embed and pos_phi_free gradients of the two
+  diagonal routes rewritten December 27, 2026, same build, for PR 125, which forms the projected mean before the
+  source root and so changes only the float32 summation order of the frame gradient) (block_glk K=4 H=2 and so_n
   [("l1", 2)] K=6 H=2 on four projected routes): initial state, forward beliefs, loss and every
   gradient stay bitwise identical (so_n reproduces them because l1 is the defining representation);
 * the canonical irrep basis: closed-form SO(3) spins of any order, deterministic, and a deterministic
