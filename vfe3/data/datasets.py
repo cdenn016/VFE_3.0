@@ -26,6 +26,11 @@ from torch.utils.data import DataLoader, Dataset
 
 from vfe3.run_archive import _sha256_file  # noqa: F401  (re-exported: ablation.py imports it from here)
 
+# Every dataset name the loader accepts is registered in exactly one of the three tuples below; the
+# tuple fixes the tokenizer tag in its cache file name, its vocabulary bound, and its decoder.
+# "synthetic-period3" is the synthetic anchor: it has no text decoder, and its cache keeps the GPT-2 tag.
+_GPT2_DATASETS = ("wikitext-103", "wikitext-2", "synthetic-period3")
+
 _CL100K_DATASETS = ("wiki-ja", "wiki-en", "wiki-ar")
 
 # Datasets whose cache holds WORD-level ids (whitespace tokens, not BPE). Their vocabulary is a
@@ -49,10 +54,18 @@ def default_cache_dir() -> Path:
 
 
 def _tokenizer_tag(dataset: str) -> str:
-    """Cache tokenizer tag: word for the word-level corpora, cl100k for multilingual, GPT-2 else."""
+    """Cache tokenizer tag of a registered dataset; raises ValueError for any other name."""
     if dataset in _WORD_DATASETS:
         return "word"
-    return "tiktoken_cl100k" if dataset in _CL100K_DATASETS else "tiktoken"
+    if dataset in _CL100K_DATASETS:
+        return "tiktoken_cl100k"
+    if dataset in _GPT2_DATASETS:
+        return "tiktoken"
+    known = ", ".join(sorted(_GPT2_DATASETS + _CL100K_DATASETS + _WORD_DATASETS))
+    raise ValueError(
+        f"unknown dataset {dataset!r}: expected one of {known}. Register a new corpus in the tuple "
+        "for its tokenizer in vfe3/data/datasets.py"
+    )
 
 
 _TOKENIZER_VOCAB_SIZE = {"tiktoken": 50257, "tiktoken_cl100k": 100277}
@@ -628,7 +641,8 @@ def get_tiktoken_decoder(
     """A ``decode(token_ids) -> str`` for ``dataset``'s tokenizer, or None if unavailable.
 
     Uses the SAME tokenizer the cache was built with (cl100k for wiki-ja/wiki-en/wiki-ar, GPT-2
-    otherwise, word-level vocabulary for the ``-word`` corpora, matching :func:`_tokenizer_tag`), so
+    for the WikiText streams, word-level vocabulary for the ``-word`` corpora, matching
+    :func:`_tokenizer_tag`, which rejects unregistered names), so
     generated ids map back to text consistently. Lazy-imports tiktoken and returns None when
     tiktoken is absent or the dataset has no real tokenizer (the synthetic period-3 anchor), letting
     the caller treat None as "no sample text".
