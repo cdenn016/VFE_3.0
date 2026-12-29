@@ -22,8 +22,12 @@ This module reads :math:`A_v` and :math:`B_v` from the stored tables of a checkp
   absorbed into the shared receiving map (``token_variation_fraction``);
 * how :math:`\Gamma_v` relates to the reference covariance :math:`C_v` of the layer-0 belief of that type
   (:class:`RelationSums`): the least-squares fits :math:`\Gamma_v \approx X_vM` and :math:`\Gamma_v \approx X_vM + N`
-  with :math:`X_v = C_v` or :math:`C_v^{-1}`, each beside the same fit after the :math:`X_v` are permuted among the
-  token types. The fit with :math:`X_v = C_v` tests whether :math:`\Gamma_v` acts as the left factor :math:`C_i` of the
+  with :math:`X_v = C_v` or :math:`C_v^{-1}`, each beside two controls. ``swapped_write`` keeps the :math:`B_v` and
+  :math:`X_v` of each type and takes :math:`A_{\pi(v)}` from a random other type, :math:`\Gamma_v^\pi = B_vA_{\pi(v)}`.
+  It is the one to compare with: :math:`C_v = B_v\Sigma_vB_v^\top` is built through the read map that also enters
+  :math:`\Gamma_v`, so a fit can be large with no relation between the two maps of a type. ``permuted`` permutes the
+  :math:`X_v` among the types, which removes the shared read map as well and shows only what chance explains.
+  The fit with :math:`X_v = C_v` tests whether :math:`\Gamma_v` acts as the left factor :math:`C_i` of the
   receiver gain :math:`G_{ij} = C_iS_Q^\top V_{ij}^{-1}`, for which :math:`\Gamma_i\Gamma_k^{-1} = C_iC_k^{-1}`.
 
 The common reference change :math:`(A_v, B_v) \mapsto (A_va, a^{-1}B_v)` sends :math:`\Gamma_v` to
@@ -279,7 +283,7 @@ def measure_frame_pairs(
     counts:     Optional[torch.Tensor] = None,     # (V,) occurrences of each type in the training stream
     min_count:  Optional[int] = None,              # keep the types with counts >= min_count
     top_n:      int = DEFAULT_TOP,
-    seed:       int = 0,                           # of the permutation control
+    seed:       int = 0,                           # of the random pairing the two controls use
     chunk_rows: int = DEFAULT_CHUNK_ROWS,
     vocab:      Optional[Sequence[str]] = None,    # per-id strings for the listed types
     log:        Callable[[str], None] = print,
@@ -289,7 +293,7 @@ def measure_frame_pairs(
     ``arrays`` holds one ``(V, H)`` float64 array per name of :data:`STATISTICS`, ``cov_log_det`` and
     ``cov_mean_variance`` (:math:`\log\det C_v` and :math:`\operatorname{tr}C_v/d`), the ``(V,)`` mask ``selected``,
     and ``counts`` when given. The report summarizes the selected types per head and pooled over heads, with the
-    relation of :math:`\Gamma_v` to :math:`C_v` and :math:`C_v^{-1}` beside its permutation control.
+    relation of :math:`\Gamma_v` to :math:`C_v` and :math:`C_v^{-1}` beside its swapped-write and permutation controls.
     """
     if min_count is not None and counts is None:
         raise ValueError("min_count needs the per-type training counts")
@@ -305,11 +309,12 @@ def measure_frame_pairs(
     if ids.numel() == 0:
         raise ValueError(f"no token type has a training count of at least {min_count}")
     generator = torch.Generator().manual_seed(int(seed))
-    partner = ids[torch.randperm(int(ids.numel()), generator=generator)]                # the permutation control
+    partner = ids[torch.randperm(int(ids.numel()), generator=generator)]                # the controls' random pairing
 
     arrays = {name: np.full((V, n_heads), np.nan) for name in (*STATISTICS, "cov_log_det", "cov_mean_variance")}
     regressors = ("covariance", "precision")
-    sums = {(name, control): RelationSums(n_heads, head_dim) for name in regressors for control in (False, True)}
+    kinds = ("matched", "permuted", "swapped_write")
+    sums = {(name, kind): RelationSums(n_heads, head_dim) for name in regressors for kind in kinds}
 
     def blocks_of(rows: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         write, read = frame_pair_tables(model, rows.to(device))
@@ -332,11 +337,13 @@ def measure_frame_pairs(
         rows, others = ids[start:start + int(chunk_rows)], partner[start:start + int(chunk_rows)]
         write, read, cov = blocks_of(rows)
         gamma = round_trip(write, read)
-        other_cov = blocks_of(others)[2]
-        sums[("covariance", False)].update(gamma, cov)
-        sums[("covariance", True)].update(gamma, other_cov)
-        sums[("precision", False)].update(gamma, precision_of(cov))
-        sums[("precision", True)].update(gamma, precision_of(other_cov))
+        other_write, _, other_cov = blocks_of(others)
+        swapped = round_trip(other_write, read)                                     # B_v A_{pi(v)}
+        for name, x, other_x in (("covariance", cov, other_cov),
+                                 ("precision", precision_of(cov), precision_of(other_cov))):
+            sums[(name, "matched")].update(gamma, x)
+            sums[(name, "permuted")].update(gamma, other_x)
+            sums[(name, "swapped_write")].update(swapped, x)
     log(f"[frame pairs] {V} token types, {int(ids.numel())} selected, {n_heads} heads of width {head_dim}: "
         f"{time.perf_counter() - started:.1f}s")
 
@@ -348,15 +355,13 @@ def measure_frame_pairs(
         row: Dict[str, Any] = {"head": h}
         for name in STATISTICS:
             row[name] = _summary(arrays[name][keep, h], weights)
-        row["token_variation_fraction"] = float(fits[("covariance", False)]["token_variation_fraction"][h])
+        row["token_variation_fraction"] = float(fits[("covariance", "matched")]["token_variation_fraction"][h])
         relation: Dict[str, Any] = {}
         for name in regressors:
-            matched, control = fits[(name, False)], fits[(name, True)]
             relation[name] = {
-                "explained_linear":          float(matched["explained_linear"][h]),
-                "explained_affine":          float(matched["explained_affine"][h]),
-                "permuted_explained_linear": float(control["explained_linear"][h]),
-                "permuted_explained_affine": float(control["explained_affine"][h]),
+                prefix + key: float(fits[(name, kind)][key][h])
+                for kind, prefix in (("matched", ""), ("permuted", "permuted_"), ("swapped_write", "swapped_write_"))
+                for key in ("explained_linear", "explained_affine")
             }
         relation["rank_correlation_log_det"] = rank_correlation(
             torch.from_numpy(arrays["gamma_log_abs_det"][keep, h]), torch.from_numpy(arrays["cov_log_det"][keep, h]))
@@ -484,7 +489,7 @@ def summary_table(report: Dict[str, Any]) -> str:
     lines = [f"{report['run']}: {report['mode']}, {report['n_types_selected']} of {report['vocab_size']} token types"
              + ("" if report["min_count"] is None else f" (training count >= {report['min_count']})"),
              "  head  |G-I|_F q50 / q95    radius q50  min|eig| q05  cond(read) q50 / max  varies  "
-             "C fit (affine)  permuted"]
+             "C fit (affine)  swapped write  permuted"]
     for row in report["heads"]:
         size, relation = row["gamma_minus_identity_fro"], row["covariance_relation"]["covariance"]
         lines.append(
@@ -492,5 +497,6 @@ def summary_table(report: Dict[str, Any]) -> str:
             f"{row['gamma_spectral_radius']['q50']:>10.4f}  "
             f"{row['gamma_min_abs_eig']['q05']:>12.4f}  {row['read_condition']['q50']:>10.2f} / "
             f"{row['read_condition']['max']:<8.2f}  {row['token_variation_fraction']:>6.3f}  "
-            f"{relation['explained_affine']:>14.3f}  {relation['permuted_explained_affine']:>8.3f}")
+            f"{relation['explained_affine']:>14.3f}  {relation['swapped_write_explained_affine']:>13.3f}  "
+            f"{relation['permuted_explained_affine']:>8.3f}")
     return "\n".join(lines)
