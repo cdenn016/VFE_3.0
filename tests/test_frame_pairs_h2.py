@@ -224,6 +224,30 @@ def test_relation_fit_recovers_a_planted_relation_and_the_permutation_control_do
     assert float(fp.relation_fit(unrelated, cov)["explained_affine"][0]) < 0.2
 
 
+def test_swapped_write_control_keeps_the_read_map_and_the_covariance_of_the_token() -> None:
+    r"""The covariances are built through B_v, so the control that keeps them matched to B_v swaps only A_v."""
+    model = _model("nongroup_affine_pair")
+    report, _ = fp.measure_frame_pairs(model, log=lambda _: None)
+    ids = torch.arange(V)
+    write, read = fp.frame_pair_tables(model, ids)
+    cov = fp.reference_covariance_blocks(model, ids, read)
+    partner = torch.randperm(V, generator=torch.Generator().manual_seed(0))
+    swapped = read @ write[partner]                                  # own read block, another token's write block
+    expected = {"covariance": fp.relation_fit(swapped, cov),
+                "precision":  fp.relation_fit(swapped, torch.linalg.inv(cov))}
+    for head in report["heads"]:
+        h = head["head"]
+        for name, fit in expected.items():
+            relation = head["covariance_relation"][name]
+            assert relation["swapped_write_explained_affine"] == pytest.approx(
+                float(fit["explained_affine"][h]), rel=1e-9)
+            assert relation["swapped_write_explained_linear"] == pytest.approx(
+                float(fit["explained_linear"][h]), rel=1e-9)
+            # a different control from permuting the covariances among tokens
+            assert abs(relation["swapped_write_explained_affine"] - relation["permuted_explained_affine"]) > 1e-6
+    assert "swapped write" in fp.summary_table({"run": "r", "min_count": None, **report})
+
+
 def test_token_variation_fraction_separates_a_shared_gamma_from_one_that_varies_by_type() -> None:
     generator = torch.Generator().manual_seed(17)
     eye = torch.eye(D, dtype=torch.float64)

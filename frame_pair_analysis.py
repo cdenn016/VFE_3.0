@@ -15,7 +15,9 @@ and with :math:`B_v` invertible the model is a group-valued frame :math:`U_v = B
 tables of a checkpoint and reports per head the size and spectrum of :math:`\Gamma_v - I`, the conditioning of the read
 map, the share of :math:`\Gamma_v - I` that varies with the token type, and how :math:`\Gamma_v` relates to the
 reference covariance :math:`C_v = B_v\Sigma_vB_v^\top` of that type's layer-0 belief, beside the same fit with the
-covariances permuted among the types (:mod:`vfe3.posthoc.frame_pairs`). A run with group-valued frames has
+write maps swapped among the types and with the covariances permuted among them. Compare with the swapped-write figure,
+since :math:`C_v` is built through the same :math:`B_v` as :math:`\Gamma_v` (:mod:`vfe3.posthoc.frame_pairs`). A run
+with group-valued frames has
 :math:`\Gamma_v = I` and is reported as not applicable.
 
 Reports go to ``vfe3_runs/frame_pairs/<run>.json`` with the per-type arrays in ``<run>.npz``; no run artifact is
