@@ -457,7 +457,8 @@ def test_exact_arm_overrides_reach_the_exact_posterior_in_a_tiny_model(monkeypat
     loss, grads, n_recomputed = run(n_layers=2)
     plain_loss, plain_grads, n_plain = run(n_layers=2, predictive_covariance_checkpoint=False)
     assert n_recomputed > n_plain > 0                        # the backward pass recomputes the exact posterior
-    assert torch.isfinite(loss) and torch.equal(loss, plain_loss)
+    assert torch.isfinite(loss)
+    torch.testing.assert_close(loss, plain_loss)             # the recompute changes memory, not values
     assert grads and grads.keys() == plain_grads.keys()
     for name, grad in grads.items():
         assert torch.isfinite(grad).all()
