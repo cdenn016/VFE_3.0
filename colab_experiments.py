@@ -14,7 +14,8 @@ Suites
                                parameter-matched (1:1 with ``evaluated``) non-group controls
                                (``nongroup_affine_signed``, ``nongroup_lowrank_pair``), the
                                unconstrained two-matrix control (``nongroup_affine_pair``),
-                               and the paired ``evaluated`` reference arm.
+                               its size control ``group_type_bias`` (group frames plus a per-type MLP hidden
+                               bias of the second frame table's size), and the paired ``evaluated`` reference arm.
 * ``"tier1_covariant_rest"`` : 3-seed ``paper_arms`` ``REST``-tier covariant arms
                                (``block_family_reference`` strictly covariant stack,
                                ``block_family_cholesky`` frame-free twin,
@@ -45,6 +46,13 @@ Suites
                                ``block_family_reference``). Optional config keys: ``deconfound_arms``
                                (default: all four) and ``deconfound_h3_decode_covariance`` (default None,
                                the base decoder; e.g. ``"constant"`` in both H3 arms).
+* ``"tier1_covariant_pairs"``: 3-seed ``paper_arms`` base protocol comparing group frames with frame pairs on
+                               the strictly covariant stack (``COVARIANT_PAIR_ARMS`` over ``COVARIANT_STACK``):
+                               ``covariant_group``, ``covariant_full_pair``, its size control
+                               ``covariant_group_type_bias``, and ``covariant_signed_pair`` (equal size, round
+                               trip tied to the frame). Optional config key: ``covariant_pair_arms`` (default:
+                               all four). The arms set the covariant keys directly, because the
+                               ``fully_gauge_covariant`` switch replaces a frame pair with group frames.
 * ``"tier2_2512_controls"``  : Matched controls on the ``25.12`` (K=192, 8L, 120k) run:
                                ``2512_decode_constant`` (``decode_covariance="constant"``),
                                ``2512_chart_affine`` (``content_link_chart="affine"``), and
@@ -133,6 +141,7 @@ TRAINING_SUITES: Tuple[str, ...] = (
     "tier1_corpora",
     "tier1_receiver_links",
     "tier1_deconfound",
+    "tier1_covariant_pairs",
     "tier2_2512_controls",
 )
 POSTHOC_SUITES: Tuple[str, ...] = ("posthoc_f1_f4", "posthoc_h6_h7", "posthoc_h8")
@@ -232,6 +241,50 @@ DECONFOUND_ARMS: Dict[str, Tuple[str, Dict[str, Any], Optional[str], str]] = {
     ),
 }
 _H3_DECONFOUND_ARMS: Tuple[str, ...] = ("evaluated_row_min", "mean_distance_row_min")
+# tier1_covariant_pairs: the strictly covariant stack of block_family_reference, shared by every arm. In it a frame pair
+# (A_v, B_v) reaches the model through the round trip P_v = B_v A_v and the reparameterized tables, and the layer is
+# covariant under A -> g A, B -> B g^-1. It differs from block_family_reference in three keys: the two fixed-coordinate
+# caps are off (a pair admits no frame-condition bound) and the routing cap reads row_min, so no row routes by the prior
+# alone in one arm and not in the other.
+COVARIANT_STACK: Dict[str, Any] = {
+    "family": "gaussian_block",
+    "block_coordinates": "reference",
+    "decode_coordinates": "reference",
+    "m_table_update_mode": "adamw",
+    "sigma_max": None,
+    "phi_frame_condition_max": None,
+    "phi_mstep_max_matrix_norm": None,
+    "routing_kl_max_reference": "row_min",
+}
+# slug -> (label, overrides on top of COVARIANT_STACK, reference slug, note). Listed in run order.
+COVARIANT_PAIR_ARMS: Dict[str, Tuple[str, Dict[str, Any], Optional[str], str]] = {
+    "covariant_group": (
+        "Covariant stack: group frames (reference)",
+        {},
+        None,
+        "frame_parameterization='group_exp' (B_v = A_v^-1, so P_v = I); the reference of the covariant pair arms",
+    ),
+    "covariant_full_pair": (
+        "Covariant stack: unconstrained frame pair (A_v, B_v)",
+        {"frame_parameterization": "nongroup_affine_pair"},
+        "covariant_group",
+        "frame_parameterization='nongroup_affine_pair' (free P_v = B_v A_v; adds +V*n_gen params)",
+    ),
+    "covariant_group_type_bias": (
+        "Covariant stack: group frames plus per-type MLP hidden bias (size control)",
+        {"per_type_hidden_bias": True},
+        "covariant_group",
+        "group frames with per_type_hidden_bias (V x n_gen, the size of the pair's second table) at the frame "
+        "table's step size: the same parameter count as covariant_full_pair with no second frame map",
+    ),
+    "covariant_signed_pair": (
+        "Covariant stack: signed frame pair (I + dA, I - dA)",
+        {"frame_parameterization": "nongroup_affine_signed"},
+        "covariant_group",
+        "frame_parameterization='nongroup_affine_signed' (P_v = I - dA_v^2, tied to the frame; the parameter count "
+        "of covariant_group)",
+    ),
+}
 SECOND_CORPORA: Tuple[str, ...] = ("wiki-en", "wiki-ja")
 
 # Reference headline PPL of the 25.12 K=192 8L 120k baseline run (used for paired Delta CE in tier2).
@@ -706,6 +759,9 @@ def effective_config(
     unknown_deconfound = [a for a in cfg.get("deconfound_arms") or () if a not in DECONFOUND_ARMS]
     if unknown_deconfound:
         raise ValueError(f"deconfound_arms {unknown_deconfound} are not in {tuple(DECONFOUND_ARMS)}")
+    unknown_pairs = [a for a in cfg.get("covariant_pair_arms") or () if a not in COVARIANT_PAIR_ARMS]
+    if unknown_pairs:
+        raise ValueError(f"covariant_pair_arms {unknown_pairs} are not in {tuple(COVARIANT_PAIR_ARMS)}")
     if len(cfg["seeds"]) != len(cfg["data_seeds"]):
         raise ValueError(
             f"seeds (len {len(cfg['seeds'])}) and data_seeds (len {len(cfg['data_seeds'])}) must match"
@@ -801,6 +857,12 @@ def _apply_checkpoint_cadence(cfg: Any, checkpoint_interval: Optional[int]) -> A
     return pa.resumable_cadence(cfg, interval)
 
 
+def _type_bias_overrides(base_cfg: Any) -> Dict[str, Any]:
+    r"""The per-type MLP hidden bias, a :math:`V \times n_{\mathrm{gen}}` table (the size of a second frame table), at
+    the frame table's step size; the base records another ``m_per_type_hidden_bias_lr``."""
+    return {"per_type_hidden_bias": True, "m_per_type_hidden_bias_lr": base_cfg.m_phi_lr}
+
+
 def _compute_spec_params(spec: RunSpec) -> Dict[str, int]:
     import paper_arms as pa
 
@@ -883,6 +945,27 @@ def _build_tier1_nongroup(cfg_map: Mapping[str, Any], *, compute_counts: bool) -
         if compute_counts:
             spec_ng.params = _compute_spec_params(spec_ng)
         specs.append(spec_ng)
+
+    # The size control of nongroup_affine_pair: the second per-type table is spent on an MLP hidden bias instead of
+    # a second frame map. The frame-step settings are those of the pair arm (no condition bound).
+    control_cfg = pa.rebuild(base_cfg, {
+        **_type_bias_overrides(base_cfg), "phi_frame_condition_max": None, "phi_mstep_max_matrix_norm": None,
+    }, "tier1_nongroup: group_type_bias")
+    spec_control = RunSpec(
+        suite="tier1_nongroup",
+        arm_slug="group_type_bias",
+        arm_label="Group frames plus per-type MLP hidden bias (size control for the two-matrix arm)",
+        kind="vfe",
+        dataset="wikitext-103",
+        cfg=_apply_checkpoint_cadence(control_cfg, ckpt_every),
+        seeds=list(seeds),
+        reference_slug=ref_slug,
+        notes=["group_exp frames with per_type_hidden_bias (V x n_gen, the size of phi_inv_embed) at the frame table's "
+               "step size; phi_frame_condition_max=None as in nongroup_affine_pair; same parameter count"],
+    )
+    if compute_counts:
+        spec_control.params = _compute_spec_params(spec_control)
+    specs.append(spec_control)
     return specs
 
 
@@ -1153,6 +1236,38 @@ def _build_tier2_2512_controls(cfg_map: Mapping[str, Any], *, compute_counts: bo
     return specs
 
 
+def _build_tier1_covariant_pairs(cfg_map: Mapping[str, Any], *, compute_counts: bool) -> List[RunSpec]:
+    r"""Build the 3-seed frame-pair arms (:data:`COVARIANT_PAIR_ARMS`) on the strictly covariant stack of the k128 base."""
+    import paper_arms as pa
+
+    base_cfg = load_k128_base_cfg()
+    seeds = tier1_seed_pairs(cfg_map)
+    ckpt_every = cfg_map.get("checkpoint_interval")
+    arms = tuple(cfg_map.get("covariant_pair_arms") or COVARIANT_PAIR_ARMS)
+    specs: List[RunSpec] = []
+    for slug in arms:
+        label, declared, ref_slug, note = COVARIANT_PAIR_ARMS[slug]
+        overrides = {**COVARIANT_STACK, **declared}
+        if declared.get("per_type_hidden_bias"):
+            overrides.update(_type_bias_overrides(base_cfg))
+        arm_cfg = pa.rebuild(base_cfg, overrides, f"tier1_covariant_pairs: {slug}")
+        spec = RunSpec(
+            suite="tier1_covariant_pairs",
+            arm_slug=slug,
+            arm_label=label,
+            kind="vfe",
+            dataset="wikitext-103",
+            cfg=_apply_checkpoint_cadence(arm_cfg, ckpt_every),
+            seeds=list(seeds),
+            reference_slug=ref_slug if ref_slug in arms else None,
+            notes=[note],
+        )
+        if compute_counts:
+            spec.params = _compute_spec_params(spec)
+        specs.append(spec)
+    return specs
+
+
 def build_suite_specs(
     suite_name: str,
     cfg_map: Optional[Mapping[str, Any]] = None,
@@ -1171,6 +1286,8 @@ def build_suite_specs(
         return _build_tier1_receiver_links(cfg, compute_counts=compute_counts)
     if suite_name == "tier1_deconfound":
         return _build_tier1_deconfound(cfg, compute_counts=compute_counts)
+    if suite_name == "tier1_covariant_pairs":
+        return _build_tier1_covariant_pairs(cfg, compute_counts=compute_counts)
     if suite_name == "tier2_2512_controls":
         return _build_tier2_2512_controls(cfg, compute_counts=compute_counts)
     if suite_name == "all":

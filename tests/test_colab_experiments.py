@@ -161,6 +161,7 @@ def test_all_training_suites_build_and_validate_configs() -> None:
         "nongroup_affine_signed",
         "nongroup_lowrank_pair",
         "nongroup_affine_pair",
+        "group_type_bias",
     ]
     by_slug = {s.arm_slug: s for s in ng_specs}
     assert by_slug["evaluated"].cfg.frame_parameterization == "group_exp"
@@ -171,7 +172,13 @@ def test_all_training_suites_build_and_validate_configs() -> None:
     assert by_slug["evaluated"].params["total"] == 233_557_504
     assert by_slug["nongroup_affine_signed"].params["total"] == by_slug["evaluated"].params["total"]
     assert by_slug["nongroup_lowrank_pair"].params["total"] == by_slug["evaluated"].params["total"]
-    assert by_slug["nongroup_affine_pair"].params["total"] > by_slug["evaluated"].params["total"]
+    assert by_slug["nongroup_affine_pair"].params["total"] == 439_410_176
+    # The size control: group frames and a per-type table of the second frame table's size, at its step size.
+    control = by_slug["group_type_bias"]
+    assert control.params["total"] == by_slug["nongroup_affine_pair"].params["total"]
+    assert control.cfg.frame_parameterization == "group_exp" and control.cfg.per_type_hidden_bias is True
+    assert control.cfg.m_per_type_hidden_bias_lr == control.cfg.m_phi_lr
+    assert control.cfg.phi_frame_condition_max is None
     for sp in ng_specs:
         assert sp.seeds == [(6, 3), (23, 23), (54, 54)]
         assert sp.cfg.checkpoint_interval == 3000
@@ -228,10 +235,14 @@ def test_all_training_suites_build_and_validate_configs() -> None:
     dc_specs = ce.build_suite_specs("tier1_deconfound", compute_counts=False)
     assert len(dc_specs) == 4
 
-    # 7. all
+    # 7. tier1_covariant_pairs
+    cp_specs = ce.build_suite_specs("tier1_covariant_pairs", compute_counts=False)
+    assert len(cp_specs) == 4
+
+    # 8. all
     all_specs = ce.build_suite_specs("all", compute_counts=False)
     assert len(all_specs) == (len(ng_specs) + len(rest_specs) + 8 + len(rl_specs) + len(dc_specs)
-                              + len(t2_specs))
+                              + len(cp_specs) + len(t2_specs))
 
 
 def test_dry_run_mode_validates_all_suites_without_training(tmp_path: Path) -> None:
@@ -246,7 +257,7 @@ def test_dry_run_mode_validates_all_suites_without_training(tmp_path: Path) -> N
     )
     assert result["dry_run"] is True
     assert result["suite"] == "all"
-    assert result["n_specs"] == 29                                # 25 + the four tier1_deconfound arms
+    assert result["n_specs"] == 34                                # 26 + the deconfound and covariant pair arms
     assert not (tmp_path / "local").exists()
 
     ph_result = ce.run_suite(
@@ -618,6 +629,40 @@ def test_tier1_deconfound_arms_differ_from_the_base_in_their_declared_overrides_
     assert [s.reference_slug for s in only_h4] == [None]          # its reference is not in this invocation
     with pytest.raises(ValueError, match="deconfound_arms"):
         ce.build_suite_specs("tier1_deconfound", {**ce.CONFIG, "deconfound_arms": ("nope",)})
+
+
+def test_tier1_covariant_pair_arms_share_one_covariant_stack() -> None:
+    from dataclasses import asdict
+
+    from vfe3.gauge_covariant import gauge_covariance_failures
+
+    base = asdict(ce.load_k128_base_cfg())
+    specs = {s.arm_slug: s for s in ce.build_suite_specs("tier1_covariant_pairs", compute_counts=True)}
+    assert list(specs) == list(ce.COVARIANT_PAIR_ARMS)
+    stack = asdict(specs["covariant_group"].cfg)
+    declared = {
+        "covariant_group": set(),
+        "covariant_full_pair": {"frame_parameterization"},
+        "covariant_group_type_bias": {"per_type_hidden_bias", "m_per_type_hidden_bias_lr"},
+        "covariant_signed_pair": {"frame_parameterization"},
+    }
+    for slug, spec in specs.items():
+        assert {k for k, v in asdict(spec.cfg).items() if stack[k] != v} == declared[slug], slug
+        # The only gauge flag a pair arm leaves false is the one that asks for group-valued frames.
+        pair = spec.cfg.frame_parameterization != "group_exp"
+        assert gauge_covariance_failures(spec.cfg) == (["group_frame_parameterization"] if pair else []), slug
+        assert spec.suite == "tier1_covariant_pairs" and len(spec.seeds) == 3
+        assert spec.reference_slug == (None if slug == "covariant_group" else "covariant_group")
+    assert {k: stack[k] for k in ce.COVARIANT_STACK} == ce.COVARIANT_STACK
+    assert {k for k, v in stack.items() if base[k] != v} <= {*ce.COVARIANT_STACK, "checkpoint_interval"}
+    totals = {slug: spec.params["total"] for slug, spec in specs.items()}
+    assert totals["covariant_full_pair"] == totals["covariant_group_type_bias"] == 439_410_176
+    assert totals["covariant_group"] == totals["covariant_signed_pair"] == 233_557_504
+
+    only = ce.build_suite_specs("tier1_covariant_pairs", {**ce.CONFIG, "covariant_pair_arms": ("covariant_full_pair",)})
+    assert [s.reference_slug for s in only] == [None]             # its reference is not in this invocation
+    with pytest.raises(ValueError, match="covariant_pair_arms"):
+        ce.build_suite_specs("tier1_covariant_pairs", {**ce.CONFIG, "covariant_pair_arms": ("nope",)})
 
 
 def test_refresh_keeps_the_arms_of_an_earlier_refresh_of_the_same_suite(tmp_path: Path) -> None:
