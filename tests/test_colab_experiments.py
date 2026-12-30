@@ -229,7 +229,7 @@ def test_all_training_suites_build_and_validate_configs() -> None:
 
     # 5. tier1_receiver_links
     rl_specs = ce.build_suite_specs("tier1_receiver_links", compute_counts=False)
-    assert len(rl_specs) == 8
+    assert len(rl_specs) == 9
 
     # 6. tier1_deconfound
     dc_specs = ce.build_suite_specs("tier1_deconfound", compute_counts=False)
@@ -257,7 +257,7 @@ def test_dry_run_mode_validates_all_suites_without_training(tmp_path: Path) -> N
     )
     assert result["dry_run"] is True
     assert result["suite"] == "all"
-    assert result["n_specs"] == 36                                # 26, the deconfound, covariant pair and propagated H5 arms
+    assert result["n_specs"] == 37                                # 26, the deconfound, covariant pair and added H5 arms
     assert not (tmp_path / "local").exists()
 
     ph_result = ce.run_suite(
@@ -289,7 +289,7 @@ def test_receiver_links_suite_changes_one_setting_per_arm() -> None:
     by_slug = {s.arm_slug: s for s in specs}
     assert list(by_slug) == ["evaluated", "minimal_agent", "edges_pure_gauge", "edges_lowrank_cap3",
                              "edges_pure_gauge_r8", "edges_lowrank_cap1",
-                             "evaluated_propagated", "minimal_agent_propagated"]
+                             "evaluated_propagated", "minimal_agent_propagated", "minimal_agent_exact"]
     evaluated = by_slug["evaluated"]
     assert evaluated.reference_slug is None
     assert (evaluated.cfg.predictive_readout, evaluated.cfg.content_link_edges) == ("kernel", "off")
@@ -413,6 +413,55 @@ def test_propagated_arm_overrides_carry_covariance_through_a_tiny_model(
     (first_in, first_out), (second_in, _) = seen
     assert torch.equal(second_in, first_out)                 # the next layer receives the updated covariance
     assert not torch.allclose(first_out, first_in)
+
+
+def test_receiver_links_exact_arm_is_the_h5_arm_with_the_exact_posterior() -> None:
+    import paper_arms as pa
+
+    specs = ce.build_suite_specs("tier1_receiver_links", compute_counts=True)
+    by_slug = {s.arm_slug: s for s in specs}
+    derived, exact = by_slug["minimal_agent"], by_slug["minimal_agent_exact"]
+    # The posterior is the one change in the model; the recompute flag is there for GPU memory.
+    assert set(pa.config_difference(derived.cfg, exact.cfg)) == {"minimal_agent_inference",
+                                                                  "predictive_covariance_checkpoint"}
+    assert exact.cfg.minimal_agent_inference == "exact"
+    assert exact.cfg.predictive_covariance_checkpoint is True
+    assert exact.params == derived.params
+
+
+def test_exact_arm_overrides_reach_the_exact_posterior_in_a_tiny_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    import torch
+
+    import vfe3.model.minimal_agent as minimal_agent
+    from tests.profiles import tiny_config
+    from vfe3.model.model import VFEModel
+
+    calls = []
+    posterior = minimal_agent.exact_record_posterior
+
+    def spy(*args, **kwargs):
+        calls.append(1)
+        return posterior(*args, **kwargs)
+
+    monkeypatch.setattr(minimal_agent, "exact_record_posterior", spy)
+
+    def run(**overrides):
+        calls.clear()
+        torch.manual_seed(0)
+        model = VFEModel(tiny_config(**{**ce.RECEIVER_LINK_ARMS["minimal_agent_exact"][1], **overrides}))
+        loss = model(torch.tensor([[1, 2, 3]]), torch.tensor([[2, 3, 4]]))[1]
+        loss.backward()
+        grads = {name: p.grad for name, p in model.named_parameters() if p.grad is not None}
+        return loss.detach(), grads, len(calls)
+
+    loss, grads, n_recomputed = run(n_layers=2)
+    plain_loss, plain_grads, n_plain = run(n_layers=2, predictive_covariance_checkpoint=False)
+    assert n_recomputed > n_plain > 0                        # the backward pass recomputes the exact posterior
+    assert torch.isfinite(loss) and torch.equal(loss, plain_loss)
+    assert grads and grads.keys() == plain_grads.keys()
+    for name, grad in grads.items():
+        assert torch.isfinite(grad).all()
+        torch.testing.assert_close(grad, plain_grads[name])
 
 
 def test_posthoc_h6_h7_suite_dispatch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

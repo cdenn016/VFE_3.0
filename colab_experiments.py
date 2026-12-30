@@ -38,7 +38,8 @@ Suites
                                ``edges_pure_gauge_r8`` that matches the curved arm's parameter count,
                                and the curved arm at a second cap, ``edges_lowrank_cap1``), and H5 with the
                                covariance carried between layers (``evaluated_propagated`` and
-                               ``minimal_agent_propagated``), each paired with the ``evaluated``
+                               ``minimal_agent_propagated``), and H5 with each head's exact posterior
+                               (``minimal_agent_exact``), each paired with the ``evaluated``
                                reference; ``receiver_links_arms`` selects the arms.
 * ``"tier1_deconfound"``     : 3-seed ``paper_arms`` base protocol removing the H3 and H4 confounds of the
                                2026-12-26 audit (``DECONFOUND_ARMS``): ``evaluated_row_min`` and
@@ -135,7 +136,8 @@ CONFIG: Dict[str, Any] = {
     "posthoc_h8_triangles": 256,         # posthoc_h8: sampled triangles per window and layer
     "receiver_links_arms": ("minimal_agent", "edges_pure_gauge", "edges_lowrank_cap3",
                             "edges_pure_gauge_r8", "edges_lowrank_cap1",
-                            "evaluated_propagated", "minimal_agent_propagated"),         # tier1_receiver_links arms
+                            "evaluated_propagated", "minimal_agent_propagated",
+                            "minimal_agent_exact"),                                      # tier1_receiver_links arms
 }
 
 TRAINING_SUITES: Tuple[str, ...] = (
@@ -156,6 +158,7 @@ VALID_SUITES: Tuple[str, ...] = (*POSTHOC_SUITES, *TRAINING_SUITES, "all")
 # carried). Each carries the covariance to the next layer through the attention update and the LayerNorm
 # pushforward (the block MLP still passes it through), and keeps the decoder on the encoded covariance, which is what
 # the trained passthrough arms decode. Read the derived arm against the better of the two learned-map arms.
+# ``minimal_agent_exact`` is ``minimal_agent`` with each head's exact posterior in place of the mean field.
 _CARRIED_COVARIANCE: Dict[str, Any] = {"block_norm_covariance": "pushforward", "decode_covariance": "encoded"}
 RECEIVER_LINK_ARMS: Dict[str, Tuple[str, Dict[str, Any], str]] = {
     "minimal_agent": (
@@ -215,6 +218,16 @@ RECEIVER_LINK_ARMS: Dict[str, Tuple[str, Dict[str, Any], str]] = {
         "'spread_corrected' (the mean-field covariance plus the linearized spread between senders), "
         "block_norm_covariance='pushforward', decode_covariance='encoded'; the mean update rule is that of "
         "minimal_agent; GPU memory and step time not yet measured",
+    ),
+    "minimal_agent_exact": (
+        "H5: derived receiver, exact posterior per head",
+        {"predictive_readout": "minimal_agent", "minimal_agent_inference": "exact",
+         "predictive_covariance_checkpoint": True},
+        "predictive_readout='minimal_agent' with minimal_agent_inference='exact' (each head's exact posterior, heads "
+        "combined by assumed-density filtering) and the covariance kept as in minimal_agent, so read it against "
+        "minimal_agent for the mean-field approximation and against evaluated for H5; "
+        "predictive_covariance_checkpoint=True recomputes the readout one layer at a time in backward, for GPU "
+        "memory; GPU memory and step time not yet measured",
     ),
     "edges_lowrank_latent": (
         "H8: curved low-rank edge links with per-context receiver factors (uncapped)",
