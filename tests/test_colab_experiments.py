@@ -229,7 +229,7 @@ def test_all_training_suites_build_and_validate_configs() -> None:
 
     # 5. tier1_receiver_links
     rl_specs = ce.build_suite_specs("tier1_receiver_links", compute_counts=False)
-    assert len(rl_specs) == 6
+    assert len(rl_specs) == 8
 
     # 6. tier1_deconfound
     dc_specs = ce.build_suite_specs("tier1_deconfound", compute_counts=False)
@@ -257,7 +257,7 @@ def test_dry_run_mode_validates_all_suites_without_training(tmp_path: Path) -> N
     )
     assert result["dry_run"] is True
     assert result["suite"] == "all"
-    assert result["n_specs"] == 34                                # 26 + the deconfound and covariant pair arms
+    assert result["n_specs"] == 36                                # 26, the deconfound, covariant pair and propagated H5 arms
     assert not (tmp_path / "local").exists()
 
     ph_result = ce.run_suite(
@@ -288,7 +288,8 @@ def test_receiver_links_suite_changes_one_setting_per_arm() -> None:
     specs = ce.build_suite_specs("tier1_receiver_links", compute_counts=True)
     by_slug = {s.arm_slug: s for s in specs}
     assert list(by_slug) == ["evaluated", "minimal_agent", "edges_pure_gauge", "edges_lowrank_cap3",
-                             "edges_pure_gauge_r8", "edges_lowrank_cap1"]
+                             "edges_pure_gauge_r8", "edges_lowrank_cap1",
+                             "evaluated_propagated", "minimal_agent_propagated"]
     evaluated = by_slug["evaluated"]
     assert evaluated.reference_slug is None
     assert (evaluated.cfg.predictive_readout, evaluated.cfg.content_link_edges) == ("kernel", "off")
@@ -336,7 +337,8 @@ def test_receiver_links_suite_changes_one_setting_per_arm() -> None:
                        for s, d in by_slug["edges_lowrank_cap3"].seeds)
     for spec in specs:
         assert spec.seeds == [(6, 3), (23, 23), (54, 54)]
-        assert spec.cfg.predictive_covariance == "passthrough"            # both receivers keep the covariance
+        if not spec.arm_slug.endswith("_propagated"):
+            assert spec.cfg.predictive_covariance == "passthrough"        # both receivers keep the covariance
         assert spec.cfg.content_link_chart == "exponential"
         assert (spec.cfg.embed_dim, spec.cfg.n_heads, spec.cfg.n_layers, spec.cfg.max_steps) == (128, 4, 6, 15000)
         if spec.arm_slug != "evaluated":
@@ -355,6 +357,62 @@ def test_receiver_links_suite_changes_one_setting_per_arm() -> None:
     assert latent[1].cfg.content_link_latent is True
     with pytest.raises(ValueError, match="receiver_links_arms"):
         ce.effective_config({**ce.CONFIG, "receiver_links_arms": ("edges_flat",)}, env={})
+
+
+def test_receiver_links_propagated_arms_complete_a_two_by_two() -> None:
+    import paper_arms as pa
+
+    specs = ce.build_suite_specs("tier1_receiver_links", compute_counts=True)
+    by_slug = {s.arm_slug: s for s in specs}
+    kept, kept_derived = by_slug["evaluated"], by_slug["minimal_agent"]
+    carried, carried_derived = by_slug["evaluated_propagated"], by_slug["minimal_agent_propagated"]
+    # Each new arm differs from the trained arm of the same receiver in the covariance settings alone.
+    covariance = {"predictive_covariance", "block_norm_covariance", "decode_covariance"}
+    assert set(pa.config_difference(kept.cfg, carried.cfg)) == covariance
+    assert set(pa.config_difference(kept_derived.cfg, carried_derived.cfg)) == covariance
+    # The two new arms differ in the receiver, each with the covariance rule that keeps the spread between senders.
+    assert set(pa.config_difference(carried.cfg, carried_derived.cfg)) == {"predictive_readout",
+                                                                            "predictive_covariance"}
+    assert carried.cfg.predictive_covariance == "moment_matched"
+    assert carried_derived.cfg.predictive_covariance == "spread_corrected"
+    assert carried_derived.cfg.minimal_agent_inference == "mean_field"
+    for spec in (carried, carried_derived):
+        assert spec.cfg.block_norm_covariance == "pushforward"
+        assert spec.cfg.decode_covariance == "encoded"      # the decoder reads what it reads in the trained arms
+    assert carried.params == kept.params
+    assert carried_derived.params == kept_derived.params
+
+
+@pytest.mark.parametrize("slug", ["evaluated_propagated", "minimal_agent_propagated"])
+def test_propagated_arm_overrides_carry_covariance_through_a_tiny_model(
+    slug: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import torch
+
+    import vfe3.model.stack as stack
+    from tests.profiles import tiny_config
+    from vfe3.model.model import VFEModel
+
+    seen = []
+    block = stack.vfe_block
+
+    def spy(belief, *args, **kwargs):
+        out = block(belief, *args, **kwargs)
+        seen.append((belief.sigma.detach().clone(), out.sigma.detach().clone()))
+        return out
+
+    monkeypatch.setattr(stack, "vfe_block", spy)
+    torch.manual_seed(0)
+    model = VFEModel(tiny_config(
+        **ce.RECEIVER_LINK_ARMS[slug][1], n_layers=2, norm_type_block="layernorm", layernorm_affine=True,
+        use_block_mlp=True, block_mlp_covariance="passthrough", minimal_agent_inference="mean_field"))
+    loss = model(torch.tensor([[1, 2, 3]]), torch.tensor([[2, 3, 4]]))[1]
+    loss.backward()
+    assert torch.isfinite(loss)
+    assert all(torch.isfinite(p.grad).all() for p in model.parameters() if p.grad is not None)
+    (first_in, first_out), (second_in, _) = seen
+    assert torch.equal(second_in, first_out)                 # the next layer receives the updated covariance
+    assert not torch.allclose(first_out, first_in)
 
 
 def test_posthoc_h6_h7_suite_dispatch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
