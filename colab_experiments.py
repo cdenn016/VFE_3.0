@@ -36,8 +36,11 @@ Suites
                                derived receiver) and H8 (``edges_pure_gauge`` and
                                ``edges_lowrank_cap3`` edge-dependent links, the rank-8 control
                                ``edges_pure_gauge_r8`` that matches the curved arm's parameter count,
-                               and the curved arm at a second cap, ``edges_lowrank_cap1``), each paired
-                               with the ``evaluated`` reference; ``receiver_links_arms`` selects the arms.
+                               and the curved arm at a second cap, ``edges_lowrank_cap1``), and H5 with the
+                               covariance carried between layers (``evaluated_propagated`` and
+                               ``minimal_agent_propagated``), and H5 with each head's exact posterior
+                               (``minimal_agent_exact``), each paired with the ``evaluated``
+                               reference; ``receiver_links_arms`` selects the arms.
 * ``"tier1_deconfound"``     : 3-seed ``paper_arms`` base protocol removing the H3 and H4 confounds of the
                                2026-12-26 audit (``DECONFOUND_ARMS``): ``evaluated_row_min`` and
                                ``mean_distance_row_min`` (``routing_kl_max_reference="row_min"``, so no
@@ -132,7 +135,9 @@ CONFIG: Dict[str, Any] = {
     "posthoc_h8_windows": 64,            # posthoc_h8: evenly spaced evaluation windows; None = the whole split
     "posthoc_h8_triangles": 256,         # posthoc_h8: sampled triangles per window and layer
     "receiver_links_arms": ("minimal_agent", "edges_pure_gauge", "edges_lowrank_cap3",
-                            "edges_pure_gauge_r8", "edges_lowrank_cap1"),                # tier1_receiver_links arms
+                            "edges_pure_gauge_r8", "edges_lowrank_cap1",
+                            "evaluated_propagated", "minimal_agent_propagated",
+                            "minimal_agent_exact"),                                      # tier1_receiver_links arms
 }
 
 TRAINING_SUITES: Tuple[str, ...] = (
@@ -148,10 +153,16 @@ POSTHOC_SUITES: Tuple[str, ...] = ("posthoc_f1_f4", "posthoc_h6_h7", "posthoc_h8
 VALID_SUITES: Tuple[str, ...] = (*POSTHOC_SUITES, *TRAINING_SUITES, "all")
 
 # tier1_receiver_links: slug -> (label, overrides of the k128 base, note). The base already uses the exponential
-# chart, covariance passthrough and four equal heads, so each arm differs from ``evaluated`` in one setting.
+# chart, covariance passthrough and four equal heads, so the H5 and H8 arms differ from ``evaluated`` in one setting.
+# The two ``_propagated`` arms complete a 2x2 for H5 (learned output map or derived receiver, covariance kept or
+# carried). Each carries the covariance to the next layer through the attention update and the LayerNorm
+# pushforward (the block MLP still passes it through), and keeps the decoder on the encoded covariance, which is what
+# the trained passthrough arms decode. Read the derived arm against the better of the two learned-map arms.
+# ``minimal_agent_exact`` is ``minimal_agent`` with each head's exact posterior in place of the mean field.
+_CARRIED_COVARIANCE: Dict[str, Any] = {"block_norm_covariance": "pushforward", "decode_covariance": "encoded"}
 RECEIVER_LINK_ARMS: Dict[str, Tuple[str, Dict[str, Any], str]] = {
     "minimal_agent": (
-        "H5: derived receiver (exact conditioning, key tied to content, no O)",
+        "H5: derived receiver (mean field, key tied to content, no O)",
         {"predictive_readout": "minimal_agent"},
         "predictive_readout='minimal_agent' (mean_field, one CAVI sweep); both arms keep the incoming covariance "
         "(predictive_covariance='passthrough'), so the arms differ in the receiver alone; 196,584 fewer "
@@ -192,6 +203,31 @@ RECEIVER_LINK_ARMS: Dict[str, Tuple[str, Dict[str, Any], str]] = {
         "content_link_edges='lowrank' as edges_lowrank_cap3 with content_link_edge_max_norm=1 (c_ij = min(1, "
         "1/max(||A_i B_j^T||, ||B_j^T A_i||)), so every link has ||E_ij||_2 <= e); the parameter count of "
         "edges_lowrank_cap3; EXPENSIVE",
+    ),
+    "evaluated_propagated": (
+        "H5: learned output map, covariance carried between layers",
+        {"predictive_covariance": "moment_matched", **_CARRIED_COVARIANCE},
+        "predictive_covariance='moment_matched' (the predictive kernel's covariance, residual included), "
+        "block_norm_covariance='pushforward', decode_covariance='encoded'; the learned-map arm of the carried "
+        "comparison; GPU memory and step time not yet measured",
+    ),
+    "minimal_agent_propagated": (
+        "H5: derived receiver, covariance carried between layers",
+        {"predictive_readout": "minimal_agent", "predictive_covariance": "spread_corrected", **_CARRIED_COVARIANCE},
+        "predictive_readout='minimal_agent' (mean_field, one CAVI sweep) with predictive_covariance="
+        "'spread_corrected' (the mean-field covariance plus the linearized spread between senders), "
+        "block_norm_covariance='pushforward', decode_covariance='encoded'; the mean update rule is that of "
+        "minimal_agent; GPU memory and step time not yet measured",
+    ),
+    "minimal_agent_exact": (
+        "H5: derived receiver, exact posterior per head",
+        {"predictive_readout": "minimal_agent", "minimal_agent_inference": "exact",
+         "predictive_covariance_checkpoint": True},
+        "predictive_readout='minimal_agent' with minimal_agent_inference='exact' (each head's exact posterior, heads "
+        "combined by assumed-density filtering) and the covariance kept as in minimal_agent, so read it against "
+        "minimal_agent for the mean-field approximation and against evaluated for H5; "
+        "predictive_covariance_checkpoint=True recomputes the readout one layer at a time in backward, for GPU "
+        "memory; GPU memory and step time not yet measured",
     ),
     "edges_lowrank_latent": (
         "H8: curved low-rank edge links with per-context receiver factors (uncapped)",
@@ -1022,7 +1058,7 @@ def _build_tier1_covariant_rest(cfg_map: Mapping[str, Any], *, compute_counts: b
 
 
 def _build_tier1_receiver_links(cfg_map: Mapping[str, Any], *, compute_counts: bool) -> List[RunSpec]:
-    r"""Build the 3-seed H5 and H8 arms on the k128 base, each differing from ``evaluated`` in one setting."""
+    r"""Build the 3-seed H5 and H8 arms on the k128 base, the overrides of each from :data:`RECEIVER_LINK_ARMS`."""
     import paper_arms as pa
 
     base_cfg = load_k128_base_cfg()
