@@ -56,6 +56,11 @@ Suites
                                trip tied to the frame). Optional config key: ``covariant_pair_arms`` (default:
                                all four). The arms set the covariant keys directly, because the
                                ``fully_gauge_covariant`` switch replaces a frame pair with group frames.
+* ``"tier1_two_sided_table"``: 3-seed ``paper_arms`` base protocol for one conventional transformer
+                               (``tf_type_table_rw_alibi_opt``): the per-type table applied as the token frames
+                               are (read through :math:`\exp(-X_v)`, written through :math:`\exp(X_v)`) at the
+                               optimizer settings of the tuned read-only table arm, which neither
+                               ``paper_arms`` row has together.
 * ``"tier2_2512_controls"``  : Matched controls on the ``25.12`` (K=192, 8L, 120k) run:
                                ``2512_decode_constant`` (``decode_covariance="constant"``),
                                ``2512_chart_affine`` (``content_link_chart="affine"``), and
@@ -147,6 +152,7 @@ TRAINING_SUITES: Tuple[str, ...] = (
     "tier1_receiver_links",
     "tier1_deconfound",
     "tier1_covariant_pairs",
+    "tier1_two_sided_table",
     "tier2_2512_controls",
 )
 POSTHOC_SUITES: Tuple[str, ...] = ("posthoc_f1_f4", "posthoc_h6_h7", "posthoc_h8")
@@ -1304,6 +1310,31 @@ def _build_tier1_covariant_pairs(cfg_map: Mapping[str, Any], *, compute_counts: 
     return specs
 
 
+def _build_tier1_two_sided_table(cfg_map: Mapping[str, Any], *, compute_counts: bool) -> List[RunSpec]:
+    r"""The read-and-write per-type table transformer at the tuned read-only arm's optimizer, 3 seeds, k128 base.
+
+    Both halves come from ``paper_arms.ARMS``, so the arm is one change from each of those rows. It is kept out
+    of that table, whose rows are the manuscript's.
+    """
+    import paper_arms as pa
+
+    two_sided = pa.ARMS["Per-type read-and-write table, ALiBi"]
+    tuned_read = pa.ARMS["Per-type read table, ALiBi, realization optimizer"]
+    label = "Per-type read-and-write table, ALiBi, realization optimizer"
+    spec = {"group": two_sided["group"], "slug": "tf_type_table_rw_alibi_opt",
+            "baseline": {**two_sided["baseline"], "overrides": dict(tuned_read["baseline"]["overrides"])}}
+    base = pa.Base(name="k128_paper_arms", run_dir=ROOT, cfg=load_k128_base_cfg(), dataset="wikitext-103")
+    seeds = tier1_seed_pairs(cfg_map)
+    plan = pa.resolve_arm(base, label, spec, budget="base_protocol", seeds=seeds, counts=compute_counts,
+                          baseline_overrides=dict(cfg_map.get("baseline_overrides") or {"lr": 3e-3}))
+    if plan.status != "ready":
+        raise RuntimeError(f"tier1_two_sided_table did not resolve as ready (status={plan.status!r}, "
+                           f"reason={plan.reason!r})")
+    return [RunSpec(suite="tier1_two_sided_table", arm_slug=spec["slug"], arm_label=label, kind=plan.kind,
+                    dataset="wikitext-103", cfg=plan.cfg, seeds=list(seeds), notes=list(plan.notes),
+                    params=plan.params)]
+
+
 def build_suite_specs(
     suite_name: str,
     cfg_map: Optional[Mapping[str, Any]] = None,
@@ -1324,6 +1355,8 @@ def build_suite_specs(
         return _build_tier1_deconfound(cfg, compute_counts=compute_counts)
     if suite_name == "tier1_covariant_pairs":
         return _build_tier1_covariant_pairs(cfg, compute_counts=compute_counts)
+    if suite_name == "tier1_two_sided_table":
+        return _build_tier1_two_sided_table(cfg, compute_counts=compute_counts)
     if suite_name == "tier2_2512_controls":
         return _build_tier2_2512_controls(cfg, compute_counts=compute_counts)
     if suite_name == "all":
