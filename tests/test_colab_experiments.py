@@ -239,10 +239,43 @@ def test_all_training_suites_build_and_validate_configs() -> None:
     cp_specs = ce.build_suite_specs("tier1_covariant_pairs", compute_counts=False)
     assert len(cp_specs) == 4
 
-    # 8. all
+    # 8. tier1_two_sided_table
+    ts_specs = ce.build_suite_specs("tier1_two_sided_table", compute_counts=False)
+    assert len(ts_specs) == 1
+
+    # 9. all
     all_specs = ce.build_suite_specs("all", compute_counts=False)
     assert len(all_specs) == (len(ng_specs) + len(rest_specs) + 8 + len(rl_specs) + len(dc_specs)
-                              + len(cp_specs) + len(t2_specs))
+                              + len(cp_specs) + len(ts_specs) + len(t2_specs))
+
+
+def test_two_sided_table_suite_joins_the_two_sided_table_with_the_tuned_optimizer() -> None:
+    import dataclasses
+
+    import paper_arms as pa
+
+    tuned_read, two_sided = ("Per-type read table, ALiBi, realization optimizer",
+                             "Per-type read-and-write table, ALiBi")
+    (spec,) = ce.build_suite_specs("tier1_two_sided_table", compute_counts=True)
+    assert (spec.suite, spec.arm_slug, spec.kind) == (
+        "tier1_two_sided_table", "tf_type_table_rw_alibi_opt", "baseline")
+    assert spec.seeds == [(6, 3), (23, 23), (54, 54)] and spec.reference_slug is None
+    cfg = spec.cfg
+    assert (cfg.per_type_table, cfg.adam_beta2, cfg.weight_decay, cfg.per_type_table_weight_decay) == (
+        "block_rw", 0.999, 0.0, 0.1)
+    assert (cfg.beta_attention_prior, cfg.pos_rotation, cfg.lr) == ("causal_alibi", "none", 3e-3)
+
+    # One step from each existing row: the table's sides from the tuned arm, the optimizer from the two-sided arm.
+    base = pa.Base(name="k128_paper_arms", run_dir=ce.ROOT, cfg=ce.load_k128_base_cfg(), dataset="wikitext-103")
+    plans = {label: pa.resolve_arm(base, label, pa.ARMS[label], budget="base_protocol", seeds=spec.seeds,
+                                   counts=True, baseline_overrides=ce.CONFIG["baseline_overrides"])
+             for label in (tuned_read, two_sided)}
+    def differs(label: str) -> set:
+        other = dataclasses.asdict(plans[label].cfg)
+        return {key for key, value in dataclasses.asdict(cfg).items() if value != other[key]}
+    assert differs(tuned_read) == {"per_type_table"}
+    assert differs(two_sided) == {"adam_beta2", "weight_decay", "per_type_table_weight_decay"}
+    assert spec.params["total"] == plans[two_sided].params["total"] == plans[tuned_read].params["total"]
 
 
 def test_dry_run_mode_validates_all_suites_without_training(tmp_path: Path) -> None:
@@ -257,7 +290,7 @@ def test_dry_run_mode_validates_all_suites_without_training(tmp_path: Path) -> N
     )
     assert result["dry_run"] is True
     assert result["suite"] == "all"
-    assert result["n_specs"] == 37                                # 26, the deconfound, covariant pair and added H5 arms
+    assert result["n_specs"] == 38                    # 26, the deconfound, covariant pair, added H5 and two-sided arms
     assert not (tmp_path / "local").exists()
 
     ph_result = ce.run_suite(
