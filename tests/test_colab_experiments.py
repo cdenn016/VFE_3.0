@@ -243,10 +243,14 @@ def test_all_training_suites_build_and_validate_configs() -> None:
     ts_specs = ce.build_suite_specs("tier1_two_sided_table", compute_counts=False)
     assert len(ts_specs) == 1
 
-    # 9. all
+    # 9. tier1_linear_decoder
+    ld_specs = ce.build_suite_specs("tier1_linear_decoder", compute_counts=False)
+    assert len(ld_specs) == 1
+
+    # 10. all
     all_specs = ce.build_suite_specs("all", compute_counts=False)
     assert len(all_specs) == (len(ng_specs) + len(rest_specs) + 8 + len(rl_specs) + len(dc_specs)
-                              + len(cp_specs) + len(ts_specs) + len(t2_specs))
+                              + len(cp_specs) + len(ts_specs) + len(ld_specs) + len(t2_specs))
 
 
 def test_two_sided_table_suite_joins_the_two_sided_table_with_the_tuned_optimizer() -> None:
@@ -278,6 +282,20 @@ def test_two_sided_table_suite_joins_the_two_sided_table_with_the_tuned_optimize
     assert spec.params["total"] == plans[two_sided].params["total"] == plans[tuned_read].params["total"]
 
 
+def test_linear_decoder_suite_is_the_paper_arm_one_change_from_the_base() -> None:
+    import dataclasses
+
+    (spec,) = ce.build_suite_specs("tier1_linear_decoder", compute_counts=True)
+    assert (spec.suite, spec.arm_slug, spec.kind) == ("tier1_linear_decoder", "linear_decoder", "vfe")
+    assert spec.seeds == [(6, 3), (23, 23), (54, 54)] and spec.reference_slug is None
+    base = dataclasses.asdict(ce.load_k128_base_cfg())
+    changed = {key for key, value in dataclasses.asdict(spec.cfg).items() if value != base[key]}
+    assert changed <= {"decode_mode", "checkpoint_interval"} and spec.cfg.decode_mode == "linear"
+    assert base["decode_mode"] != "linear"
+    assert spec.cfg.checkpoint_interval == ce.CONFIG["checkpoint_interval"]
+    assert spec.params["total"] > 0
+
+
 def test_dry_run_mode_validates_all_suites_without_training(tmp_path: Path) -> None:
     result = ce.run_suite(
         {
@@ -290,7 +308,7 @@ def test_dry_run_mode_validates_all_suites_without_training(tmp_path: Path) -> N
     )
     assert result["dry_run"] is True
     assert result["suite"] == "all"
-    assert result["n_specs"] == 38                    # 26, the deconfound, covariant pair, added H5 and two-sided arms
+    assert result["n_specs"] == 39     # 26, the deconfound, covariant pair, added H5, two-sided and linear-decoder arms
     assert not (tmp_path / "local").exists()
 
     ph_result = ce.run_suite(
