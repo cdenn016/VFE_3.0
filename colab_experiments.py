@@ -61,6 +61,8 @@ Suites
                                are (read through :math:`\exp(-X_v)`, written through :math:`\exp(X_v)`) at the
                                optimizer settings of the tuned read-only table arm, which neither
                                ``paper_arms`` row has together.
+* ``"tier1_linear_decoder"`` : 3-seed ``paper_arms`` base protocol for the ``linear_decoder`` arm
+                               (``decode_mode="linear"``): the frame model with the baseline's decoder family.
 * ``"tier2_2512_controls"``  : Matched controls on the ``25.12`` (K=192, 8L, 120k) run:
                                ``2512_decode_constant`` (``decode_covariance="constant"``),
                                ``2512_chart_affine`` (``content_link_chart="affine"``), and
@@ -153,6 +155,7 @@ TRAINING_SUITES: Tuple[str, ...] = (
     "tier1_deconfound",
     "tier1_covariant_pairs",
     "tier1_two_sided_table",
+    "tier1_linear_decoder",
     "tier2_2512_controls",
 )
 POSTHOC_SUITES: Tuple[str, ...] = ("posthoc_f1_f4", "posthoc_h6_h7", "posthoc_h8")
@@ -1335,6 +1338,22 @@ def _build_tier1_two_sided_table(cfg_map: Mapping[str, Any], *, compute_counts: 
                     params=plan.params)]
 
 
+def _build_tier1_linear_decoder(cfg_map: Mapping[str, Any], *, compute_counts: bool) -> List[RunSpec]:
+    r"""The ``paper_arms`` row "Linear decoder" on the k128 base, 3 seeds."""
+    import paper_arms as pa
+
+    label = "Linear decoder"
+    base = pa.Base(name="k128_paper_arms", run_dir=ROOT, cfg=load_k128_base_cfg(), dataset="wikitext-103")
+    seeds = tier1_seed_pairs(cfg_map)
+    plan = pa.resolve_arm(base, label, pa.ARMS[label], budget="base_protocol", seeds=seeds, counts=compute_counts)
+    if plan.status != "ready":
+        raise RuntimeError(f"tier1_linear_decoder did not resolve as ready (status={plan.status!r}, "
+                           f"reason={plan.reason!r})")
+    cfg = _apply_checkpoint_cadence(plan.cfg, cfg_map.get("checkpoint_interval"))
+    return [RunSpec(suite="tier1_linear_decoder", arm_slug=pa.ARMS[label]["slug"], arm_label=label, kind=plan.kind,
+                    dataset="wikitext-103", cfg=cfg, seeds=list(seeds), notes=list(plan.notes), params=plan.params)]
+
+
 def build_suite_specs(
     suite_name: str,
     cfg_map: Optional[Mapping[str, Any]] = None,
@@ -1357,6 +1376,8 @@ def build_suite_specs(
         return _build_tier1_covariant_pairs(cfg, compute_counts=compute_counts)
     if suite_name == "tier1_two_sided_table":
         return _build_tier1_two_sided_table(cfg, compute_counts=compute_counts)
+    if suite_name == "tier1_linear_decoder":
+        return _build_tier1_linear_decoder(cfg, compute_counts=compute_counts)
     if suite_name == "tier2_2512_controls":
         return _build_tier2_2512_controls(cfg, compute_counts=compute_counts)
     if suite_name == "all":
