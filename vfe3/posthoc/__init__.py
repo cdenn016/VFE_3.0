@@ -22,6 +22,9 @@ Modules (imported lazily by the caller; this package imports nothing heavy on it
 * :mod:`~vfe3.posthoc.frame_pairs`: the round-trip map :math:`\Gamma_v = B_vA_v` of a non-group frame pair by token
   type, read from the stored tables, and its relation to the reference covariance (driver:
   ``frame_pair_analysis.py``).
+* :mod:`~vfe3.posthoc.information_transfer`: Shannon information from one token to later ones, on the attention
+  edges and by token substitution, and the loss of two runs by context length (driver:
+  ``information_transfer_analysis.py``).
 * :mod:`~vfe3.posthoc.figures`: the S1 panels A (endpoints) and B, S2 panels A/B, M5, v2:872 and
   CE-by-context figures.
 * :mod:`~vfe3.posthoc.report`: the orchestrating :func:`~vfe3.posthoc.report.run_posthoc` and the
