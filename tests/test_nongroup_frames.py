@@ -661,3 +661,74 @@ def test_nongroup_lowrank_validation_rejects_head_dim_not_divisible_by_4() -> No
         payload = serialize_config(cfg)
         assert payload["frame_parameterization"] == mode
         assert config_from_serialized(json.loads(json.dumps(payload)), source="test") == cfg
+
+
+# ------------------------------------------------------------------------------------------------
+# Group frames in the affine chart: group_affine (A = I + Delta, B = A^-1)
+# ------------------------------------------------------------------------------------------------
+
+def test_group_affine_is_the_affine_chart_with_an_inverse_read_map() -> None:
+    """``group_affine`` has the ``group_exp`` parameters, writes ``I + Delta`` and reads its inverse."""
+    torch.manual_seed(17)
+    m_group = VFEModel(_nongroup_cfg(frame_parameterization="group_exp"))
+    cfg = _nongroup_cfg(frame_parameterization="group_affine")
+    torch.manual_seed(17)
+    model = VFEModel(cfg)
+
+    assert list(model.state_dict()) == list(m_group.state_dict())
+    assert sum(p.numel() for p in model.parameters()) == sum(p.numel() for p in m_group.parameters())
+    assert model.prior_bank.phi_inv_embed is None
+
+    frame = model.token_type_frames(torch.arange(cfg.vocab_size))
+    eye = torch.eye(cfg.d_head)
+    delta = model.prior_bank.phi_embed.detach().reshape(cfg.vocab_size, cfg.n_heads, cfg.d_head, cfg.d_head)
+    assert torch.equal(frame.forward, eye + delta)
+    assert torch.allclose(frame.inverse @ frame.forward, eye.expand_as(frame.forward), atol=1e-6)
+    assert torch.allclose(frame.forward @ frame.inverse, eye.expand_as(frame.forward), atol=1e-6)
+
+    rep = _pure_path_report(cfg, [])
+    assert rep["gauge_flags"]["group_frame_parameterization"] is True
+    assert "group_frame_parameterization" not in gauge_covariance_failures(cfg)
+
+
+def test_group_affine_matches_the_pair_whose_read_table_holds_the_inverse() -> None:
+    """The mode is the pair arm restricted to ``B = A^-1``: same logits and loss as the pair given that table."""
+    cfg = _nongroup_cfg(frame_parameterization="group_affine")
+    torch.manual_seed(17)
+    model = VFEModel(cfg).double().eval()
+    pair = VFEModel(_nongroup_cfg(frame_parameterization="nongroup_affine_pair")).double().eval()
+    blocks = model.prior_bank.phi_embed.detach().reshape(cfg.vocab_size, cfg.n_heads, cfg.d_head, cfg.d_head)
+    eye = torch.eye(cfg.d_head, dtype=torch.float64)
+    state = dict(model.state_dict())
+    state["prior_bank.phi_inv_embed"] = (torch.linalg.inv(eye + blocks) - eye).flatten(-3)
+    pair.load_state_dict(state, strict=True)
+    tokens, targets = _sample_batch(cfg)
+    with torch.no_grad():
+        assert torch.allclose(model(tokens), pair(tokens), rtol=0.0, atol=1e-10)
+        assert torch.allclose(model(tokens, targets)[1], pair(tokens, targets)[1], rtol=0.0, atol=1e-10)
+
+
+def test_group_affine_uses_no_matrix_exp_on_any_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _boom(*args, **kwargs):
+        raise AssertionError("matrix_exp must not be called under frame_parameterization='group_affine'")
+
+    monkeypatch.setattr(torch.linalg, "matrix_exp", _boom)
+    monkeypatch.setattr(torch, "matrix_exp", _boom)
+
+    for extra in (
+        dict(decode_mode="linear", block_coordinates="local", decode_coordinates="local"),
+        dict(decode_mode="diagonal_chunked", block_coordinates="reference", decode_coordinates="reference"),
+        dict(block_mlp_mode="canonical_frame", decode_mode="linear"),
+        dict(gauge_tying="shared", decode_mode="linear"),
+    ):
+        cfg = _nongroup_cfg(frame_parameterization="group_affine", **extra)
+        torch.manual_seed(23)
+        model = VFEModel(cfg)
+        opt = build_optimizer(model, cfg)
+        tokens, targets = _sample_batch(cfg)
+        _, loss, ce = model(tokens, targets)
+        assert torch.isfinite(loss) and torch.isfinite(ce)
+        loss.backward()
+        assert model.prior_bank.phi_embed.grad.abs().max().item() > 0.0
+        opt.step()
+        assert torch.isfinite(torch.tensor(model.diagnostics(tokens)["vertex_cond_median"]))

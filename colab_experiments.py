@@ -52,10 +52,12 @@ Suites
 * ``"tier1_covariant_pairs"``: 3-seed ``paper_arms`` base protocol comparing group frames with frame pairs on
                                the strictly covariant stack (``COVARIANT_PAIR_ARMS`` over ``COVARIANT_STACK``):
                                ``covariant_group``, ``covariant_full_pair``, its size control
-                               ``covariant_group_type_bias``, and ``covariant_signed_pair`` (equal size, round
-                               trip tied to the frame). Optional config key: ``covariant_pair_arms`` (default:
-                               all four). The arms set the covariant keys directly, because the
-                               ``fully_gauge_covariant`` switch replaces a frame pair with group frames.
+                               ``covariant_group_type_bias``, ``covariant_signed_pair`` (equal size, round
+                               trip tied to the frame), and ``covariant_group_affine`` (the signed pair's write
+                               map and chart with the inverse read map). Optional config key:
+                               ``covariant_pair_arms`` (default: all five). The arms set the covariant keys
+                               directly, because the ``fully_gauge_covariant`` switch replaces a frame pair with
+                               group frames.
 * ``"tier1_two_sided_table"``: 3-seed ``paper_arms`` base protocol for one conventional transformer
                                (``tf_type_table_rw_alibi_opt``): the per-type table applied as the token frames
                                are (read through :math:`\exp(-X_v)`, written through :math:`\exp(X_v)`) at the
@@ -328,6 +330,13 @@ COVARIANT_PAIR_ARMS: Dict[str, Tuple[str, Dict[str, Any], Optional[str], str]] =
         "covariant_group",
         "frame_parameterization='nongroup_affine_signed' (P_v = I - dA_v^2, tied to the frame; the parameter count "
         "of covariant_group)",
+    ),
+    "covariant_group_affine": (
+        "Covariant stack: group frames in the affine chart (I + dA, (I + dA)^-1)",
+        {"frame_parameterization": "group_affine"},
+        "covariant_group",
+        "frame_parameterization='group_affine' (P_v = I; the signed pair's write map, chart and parameter count with "
+        "the inverse read map): separates the signed pair's frame pair from its chart",
     ),
 }
 SECOND_CORPORA: Tuple[str, ...] = ("wiki-en", "wiki-ja")

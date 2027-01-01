@@ -373,6 +373,15 @@ def test_context_manager_restores_all_state_on_exception() -> None:
 _NONGROUP = dict(m_phi_update_mode="adamw", phi_frame_condition_max=None, phi_mstep_max_matrix_norm=None)
 
 
+def test_group_affine_channel_modes_are_not_applicable_and_say_why() -> None:
+    from vfe3.frame_interventions import inapplicable_reasons
+
+    reasons = inapplicable_reasons(_make_model(frame_parameterization="group_affine", **_NONGROUP))
+    channels = ("F1_embed", "F2_attention", "F3_mlp", "F4_decode")
+    assert all("group_affine" in reasons[m] and "B_i A_i != I" not in reasons[m] for m in channels)
+    assert reasons["full"] is None and reasons["all_frames_identity"] is None
+
+
 @pytest.mark.parametrize("parameterization", ["nongroup_affine_signed", "nongroup_affine_pair"])
 def test_nongroup_frames_make_channel_modes_not_applicable(parameterization: str) -> None:
     from vfe3.frame_interventions import inapplicable_reasons

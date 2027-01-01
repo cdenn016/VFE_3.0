@@ -116,10 +116,11 @@ def test_lowrank_pair_gamma_differs_from_the_identity_by_rank_at_most_two_r() ->
     assert int(torch.linalg.matrix_rank(fp.round_trip(write, read) - eye, tol=1e-10).max()) == 2 * rank
 
 
-def test_group_valued_frames_are_not_applicable() -> None:
+@pytest.mark.parametrize("mode", ["group_exp", "group_affine"])
+def test_group_valued_frames_are_not_applicable(mode: str) -> None:
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        model = VFEModel(_nongroup_cfg(frame_parameterization="group_exp")).eval()
+        model = VFEModel(_nongroup_cfg(frame_parameterization=mode)).eval()
     with pytest.raises(NotApplicable):
         fp.frame_pair_tables(model, torch.arange(V))
 

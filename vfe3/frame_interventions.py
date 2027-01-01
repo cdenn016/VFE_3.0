@@ -308,8 +308,9 @@ def inapplicable_reasons(model: nn.Module) -> Dict[str, Optional[str]]:
     r"""Map each mode in :data:`ROLE_MODES` to ``None`` (defined) or why its ablation is undefined here.
 
     A channel ablation :math:`U_i \to I` presupposes the reference-coordinate normal form
-    (``cor:normal_form``), which needs the stored inverse frame to invert the forward frame. The non-group
-    parameterizations store :math:`(A_i, B_i)` with :math:`B_i A_i \ne I` (``vfe3/config.py``,
+    (``cor:normal_form``), which needs the stored inverse frame to invert the forward frame. ``group_affine``
+    has that (:math:`B_i = A_i^{-1}`) but its explicit-pair route is not covered by the patches below, so F1-F4 are
+    not run on it. The non-group parameterizations store :math:`(A_i, B_i)` with :math:`B_i A_i \ne I` (``vfe3/config.py``,
     ``frame_parameterization``), so F1-F4 are undefined there; F1, for one, would feed :math:`A_i\mu_p` and the
     model would read :math:`B_i A_i \mu_p \ne \mu_p`. ``all_frames_identity`` zeroes the frame tables to
     :math:`A_i = B_i = I` and stays defined. F3 runs a local block through the reference-coordinate route of
@@ -322,9 +323,14 @@ def inapplicable_reasons(model: nn.Module) -> Dict[str, Optional[str]]:
     reasons: Dict[str, Optional[str]] = {mode: None for mode in ROLE_MODES}
     parameterization = getattr(cfg, "frame_parameterization", "group_exp")
     if parameterization != "group_exp":
-        why = (f"frame_parameterization={parameterization!r} stores (A_i, B_i) with B_i A_i != I, so the "
-               "reference-coordinate normal form (cor:normal_form) does not exist and a channel-wise U_i -> I "
-               "ablation is undefined; all_frames_identity (A_i = B_i = I) is the defined ablation")
+        if parameterization == "group_affine":
+            why = ("frame_parameterization='group_affine' builds its frames by the explicit-pair route, which the "
+                   "channel-wise U_i -> I ablations do not cover; all_frames_identity (A_i = B_i = I) is the "
+                   "defined ablation")
+        else:
+            why = (f"frame_parameterization={parameterization!r} stores (A_i, B_i) with B_i A_i != I, so the "
+                   "reference-coordinate normal form (cor:normal_form) does not exist and a channel-wise U_i -> I "
+                   "ablation is undefined; all_frames_identity (A_i = B_i = I) is the defined ablation")
         for mode in ("F1_embed", "F2_attention", "F3_mlp", "F4_decode"):
             reasons[mode] = why
         return reasons

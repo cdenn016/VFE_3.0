@@ -237,7 +237,7 @@ def test_all_training_suites_build_and_validate_configs() -> None:
 
     # 7. tier1_covariant_pairs
     cp_specs = ce.build_suite_specs("tier1_covariant_pairs", compute_counts=False)
-    assert len(cp_specs) == 4
+    assert len(cp_specs) == 5
 
     # 8. tier1_two_sided_table
     ts_specs = ce.build_suite_specs("tier1_two_sided_table", compute_counts=False)
@@ -308,7 +308,7 @@ def test_dry_run_mode_validates_all_suites_without_training(tmp_path: Path) -> N
     )
     assert result["dry_run"] is True
     assert result["suite"] == "all"
-    assert result["n_specs"] == 39     # 26, the deconfound, covariant pair, added H5, two-sided and linear-decoder arms
+    assert result["n_specs"] == 40     # 26, the deconfound, covariant pair, added H5, two-sided and linear-decoder arms
     assert not (tmp_path / "local").exists()
 
     ph_result = ce.run_suite(
@@ -804,11 +804,12 @@ def test_tier1_covariant_pair_arms_share_one_covariant_stack() -> None:
         "covariant_full_pair": {"frame_parameterization"},
         "covariant_group_type_bias": {"per_type_hidden_bias", "m_per_type_hidden_bias_lr"},
         "covariant_signed_pair": {"frame_parameterization"},
+        "covariant_group_affine": {"frame_parameterization"},
     }
     for slug, spec in specs.items():
         assert {k for k, v in asdict(spec.cfg).items() if stack[k] != v} == declared[slug], slug
         # The only gauge flag a pair arm leaves false is the one that asks for group-valued frames.
-        pair = spec.cfg.frame_parameterization != "group_exp"
+        pair = spec.cfg.frame_parameterization.startswith("nongroup")
         assert gauge_covariance_failures(spec.cfg) == (["group_frame_parameterization"] if pair else []), slug
         assert spec.suite == "tier1_covariant_pairs" and len(spec.seeds) == 3
         assert spec.reference_slug == (None if slug == "covariant_group" else "covariant_group")
@@ -816,7 +817,7 @@ def test_tier1_covariant_pair_arms_share_one_covariant_stack() -> None:
     assert {k for k, v in stack.items() if base[k] != v} <= {*ce.COVARIANT_STACK, "checkpoint_interval"}
     totals = {slug: spec.params["total"] for slug, spec in specs.items()}
     assert totals["covariant_full_pair"] == totals["covariant_group_type_bias"] == 439_410_176
-    assert totals["covariant_group"] == totals["covariant_signed_pair"] == 233_557_504
+    assert totals["covariant_group"] == totals["covariant_signed_pair"] == totals["covariant_group_affine"] == 233_557_504
 
     only = ce.build_suite_specs("tier1_covariant_pairs", {**ce.CONFIG, "covariant_pair_arms": ("covariant_full_pair",)})
     assert [s.reference_slug for s in only] == [None]             # its reference is not in this invocation

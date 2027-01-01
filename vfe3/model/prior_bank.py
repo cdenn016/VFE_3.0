@@ -797,12 +797,13 @@ class PriorBank(nn.Module):
         super().__init__()
         if frame_parameterization not in (
             "group_exp",
+            "group_affine",
             "nongroup_affine_pair",
             "nongroup_affine_signed",
             "nongroup_lowrank_pair",
         ):
             raise ValueError(
-                "frame_parameterization must be 'group_exp', 'nongroup_affine_pair', "
+                "frame_parameterization must be 'group_exp', 'group_affine', 'nongroup_affine_pair', "
                 "'nongroup_affine_signed', or 'nongroup_lowrank_pair', "
                 f"got {frame_parameterization!r}")
         self.frame_parameterization = frame_parameterization
