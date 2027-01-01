@@ -316,6 +316,26 @@ def nongroup_signed_frame_pair(
     return forward, inverse
 
 
+def group_affine_frame_pair(
+    delta:    torch.Tensor,                        # (..., n_gen) Delta A coordinates
+    n_heads:  int,                                 # H
+    head_dim: int,                                 # d
+    *,
+    shared:   bool = False,                        # gauge_tying='shared': one (d, d) block expanded to H heads
+) -> Tuple[torch.Tensor, torch.Tensor]:            # (..., H, d, d) forward = I + Delta, inverse = (I + Delta)^-1
+    r"""Build a group-valued block-diagonal pair :math:`(A, B) = (I + \Delta, (I + \Delta)^{-1})`, so :math:`BA = I`.
+
+    The forward block and the parameter count are those of :func:`nongroup_signed_frame_pair`; only the read block
+    differs, :math:`(I + \Delta)^{-1} = I - \Delta + \Delta^2 - \dots` against :math:`I - \Delta`. The inverse is
+    solved in float64 and cast to the working dtype. A singular block raises ``torch.linalg.LinAlgError``.
+    """
+    forward, _ = nongroup_signed_frame_pair(delta, n_heads, head_dim, shared=shared)
+    with torch.autocast(device_type=delta.device.type, enabled=False):
+        block = forward[..., :1, :, :] if shared else forward
+        inverse = torch.linalg.inv(block.double()).to(forward.dtype).expand_as(forward)
+    return forward, inverse
+
+
 def nongroup_lowrank_frame_pair(
     coords:   torch.Tensor,                        # (..., n_gen) packed (L_a, R_a, L_b, R_b) per block
     n_heads:  int,                                 # H
@@ -368,7 +388,9 @@ def nongroup_frame_pair(
     *,
     shared:        bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    r"""Dispatch any non-group ``frame_parameterization`` mode to its ``(forward, inverse)`` block pair."""
+    r"""Dispatch an explicit-pair ``frame_parameterization`` mode to its ``(forward, inverse)`` block pair."""
+    if mode == "group_affine":
+        return group_affine_frame_pair(delta_forward, n_heads, head_dim, shared=shared)
     if mode == "nongroup_affine_pair":
         if delta_inverse is None:
             raise RuntimeError(
@@ -379,7 +401,7 @@ def nongroup_frame_pair(
         return nongroup_signed_frame_pair(delta_forward, n_heads, head_dim, shared=shared)
     if mode == "nongroup_lowrank_pair":
         return nongroup_lowrank_frame_pair(delta_forward, n_heads, head_dim, shared=shared)
-    raise ValueError(f"Unknown non-group frame_parameterization: {mode!r}")
+    raise ValueError(f"Unknown explicit-pair frame_parameterization: {mode!r}")
 
 
 def identity_frame(frame: Any) -> Any:             # CanonicalFrameContext -> CanonicalFrameContext

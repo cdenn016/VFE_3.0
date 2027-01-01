@@ -5953,7 +5953,8 @@ def _pure_path_report(
     # config_toggles for transparency.
     gauge_flags = {
         "learned_gauge_transport":   cfg.gauge_transport == "on",
-        "group_frame_parameterization": getattr(cfg, "frame_parameterization", "group_exp") == "group_exp",
+        "group_frame_parameterization": getattr(cfg, "frame_parameterization", "group_exp") in (
+            "group_exp", "group_affine"),
         "transport_gauge_equivariant": transport_registration.gauge_equivariant,
         # RoPE is folded on the right of the realized frame (U_i R_i^T), the same right-factor
         # structure as pos_phi, so both projected routes stay covariant (audit 2026-10-01 F11).

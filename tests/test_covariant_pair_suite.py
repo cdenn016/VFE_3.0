@@ -92,8 +92,10 @@ def _frame_change(model: VFEModel, g: torch.Tensor, *, frames: bool):
             return moved._replace(phi=extract_phi(log_gU, G))
         eye = torch.eye(d, dtype=torch.float64)
         delta_a = prior.phi.reshape(*prior.phi.shape[:-1], heads, d, d)
-        delta_b = prior.phi._vfe3_nongroup_phi_inv.reshape(delta_a.shape)
         g_blocks = _blocks(g, heads)
+        if model.cfg.frame_parameterization == "group_affine":          # B is rebuilt as (gA)^-1 = B g^-1
+            return moved._replace(phi=(g_blocks @ (eye + delta_a) - eye).flatten(-3))
+        delta_b = prior.phi._vfe3_nongroup_phi_inv.reshape(delta_a.shape)
         phi = (g_blocks @ (eye + delta_a) - eye).flatten(-3)
         setattr(phi, "_vfe3_nongroup_phi_inv", ((eye + delta_b) @ torch.linalg.inv(g_blocks) - eye).flatten(-3))
         return moved._replace(phi=phi)
@@ -104,7 +106,8 @@ def _relative(x: torch.Tensor, reference: torch.Tensor) -> float:
     return float((x - reference).abs().max() / reference.abs().max())
 
 
-@pytest.mark.parametrize("slug", ["covariant_group", "covariant_full_pair", "covariant_group_type_bias"])
+@pytest.mark.parametrize("slug", ["covariant_group", "covariant_full_pair", "covariant_group_type_bias",
+                                  "covariant_group_affine"])
 def test_arm_is_invariant_under_a_local_change_of_frame(slug: str) -> None:
     model = _model(_arm(slug))
     original = model.prior_bank.encode

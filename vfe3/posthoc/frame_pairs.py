@@ -61,6 +61,7 @@ STATISTICS: Tuple[str, ...] = (
 REFERENCE_INVARIANT: Tuple[str, ...] = (
     "gamma_spectral_radius", "gamma_min_abs_eig", "gamma_negative_real_fraction", "gamma_log_abs_det")
 QUANTILES: Tuple[Tuple[str, float], ...] = (("q05", 0.05), ("q25", 0.25), ("q50", 0.5), ("q75", 0.75), ("q95", 0.95))
+_GROUP_VALUED: Tuple[str, ...] = ("group_exp", "group_affine")     # B_v = A_v^-1 by construction
 DEFAULT_CHUNK_ROWS = 2048
 DEFAULT_TOP = 20
 
@@ -76,15 +77,15 @@ def frame_pair_tables(
 ) -> Tuple[torch.Tensor, torch.Tensor]:            # (R, H, d, d) float64 write blocks A_v and read blocks B_v
     r"""The write and read blocks :math:`(A_v, B_v)` of the token types ``rows``, built by the model's own builder.
 
-    Raises :class:`~vfe3.posthoc.interventions.NotApplicable` for ``frame_parameterization='group_exp'``, where
-    :math:`B_v = A_v^{-1}` and :math:`\Gamma_v = I` by construction.
+    Raises :class:`~vfe3.posthoc.interventions.NotApplicable` for ``frame_parameterization`` ``'group_exp'`` and
+    ``'group_affine'``, where :math:`B_v = A_v^{-1}` and :math:`\Gamma_v = I` by construction.
     """
     from vfe3.model.frame_actions import nongroup_frame_pair
 
     cfg = model.cfg
     mode = getattr(cfg, "frame_parameterization", "group_exp")
-    if mode == "group_exp":
-        raise NotApplicable("frame_parameterization='group_exp': the read block is the inverse of the write block, "
+    if mode in _GROUP_VALUED:
+        raise NotApplicable(f"frame_parameterization={mode!r}: the read block is the inverse of the write block, "
                             "so Gamma_v = I for every token type and there is nothing to measure")
     bank = model.prior_bank
     n_heads, head_dim = len(model.group.irrep_dims), int(model.group.irrep_dims[0])
@@ -440,8 +441,8 @@ def run_checkpoint_frame_pairs(
     ckpt_name = _resolve_checkpoint_name(run_path, checkpoint)
     info = st.load_run_info(run_path, ckpt_name, drop_unknown_config_fields=drop_unknown_config_fields)
     mode = getattr(info.cfg, "frame_parameterization", "group_exp")
-    if mode == "group_exp":                                                             # before the model is built
-        raise NotApplicable("frame_parameterization='group_exp': the read block is the inverse of the write block, "
+    if mode in _GROUP_VALUED:                                                           # before the model is built
+        raise NotApplicable(f"frame_parameterization={mode!r}: the read block is the inverse of the write block, "
                             "so Gamma_v = I for every token type and there is nothing to measure")
     cache = Path(cache_dir) if cache_dir is not None else None
     notes: List[str] = []

@@ -79,11 +79,15 @@ _apply_config_notice_filter()
 _VALID_GAUGE_TRANSPORT     = ("on", "off", "frozen")
 _VALID_FRAME_PARAMETERIZATIONS = (
     "group_exp",
+    "group_affine",
     "nongroup_affine_pair",
     "nongroup_affine_signed",
     "nongroup_lowrank_pair",
 )
-_NONGROUP_FRAME_PARAMETERIZATIONS = (
+# Modes whose forward builds an explicit (A, B) block pair (vfe3.model.frame_actions.nongroup_frame_pair) instead of
+# the Lie-exponential transport. group_affine takes this route with B = A^-1.
+_EXPLICIT_PAIR_FRAME_PARAMETERIZATIONS = (
+    "group_affine",
     "nongroup_affine_pair",
     "nongroup_affine_signed",
     "nongroup_lowrank_pair",
@@ -508,9 +512,13 @@ class VFE3Config:
     #   frozen  a random fixed frame: keeps phi_scale, coerces m_phi_lr=0 (same parameter count as "on")
     gauge_transport:                  str             = "on"
 
-    # "group_exp" | "nongroup_affine_pair" | "nongroup_affine_signed" | "nongroup_lowrank_pair"
+    # "group_exp" | "group_affine" | "nongroup_affine_pair" | "nongroup_affine_signed" | "nongroup_lowrank_pair"
     # Parameterization of the per-type vertex frame pair (U_i, U_i^{-1}) -> (A_i, B_i):
     #   group_exp               one Lie-algebra table phi_embed mapped via U = exp(phi.G), U^{-1} = exp(-phi.G) (default)
+    #   group_affine            group-valued frames in the affine chart (1:1 with group_exp, single phi_embed table):
+    #                           forward_frame = I + Delta, inverse_frame = (I + Delta)^-1, so BA = I. The chart control
+    #                           for nongroup_affine_signed, which differs from it only in B. I + Delta is not confined
+    #                           to the invertible matrices: a singular block raises in linalg.inv
     #   nongroup_affine_pair    two independent unconstrained block-diagonal delta tables phi_embed (Delta A) and
     #                           phi_inv_embed (Delta B) yielding forward_frame = I + Delta A, inverse_frame = I + Delta B
     #                           (zero matrix_exp, zero B = A^{-1} coupling; adds +V*n_gen params via phi_inv_embed)
@@ -519,7 +527,7 @@ class VFE3Config:
     #   nongroup_lowrank_pair   parameter-matched (1:1 with group_exp, single phi_embed table, requires head_dim % 4 == 0):
     #                           packs four (d, d/4) factors (L_a, R_a, L_b, R_b) per block -> A = I + L_a R_a^T,
     #                           B = I + L_b R_b^T (completely independent A and B, zero shared params, zero matrix_exp)
-    # All three non-group modes require: gauge_group="block_glk", encode_mode="per_token", pos_phi="none",
+    # group_affine and the three non-group modes require: gauge_group="block_glk", encode_mode="per_token", pos_phi="none",
     # m_phi_update_mode="adamw", phi_frame_condition_max=None, phi_mstep_max_matrix_norm=None.
     frame_parameterization:           str             = "group_exp"
 
@@ -1647,7 +1655,7 @@ class VFE3Config:
             )
 
         _require(self.frame_parameterization, _VALID_FRAME_PARAMETERIZATIONS, "frame_parameterization")
-        if self.frame_parameterization in _NONGROUP_FRAME_PARAMETERIZATIONS:
+        if self.frame_parameterization in _EXPLICIT_PAIR_FRAME_PARAMETERIZATIONS:
             nongroup_problems = []
             if self.gauge_group != "block_glk":
                 nongroup_problems.append(f"gauge_group='block_glk' (got {self.gauge_group!r})")
@@ -3076,10 +3084,10 @@ class VFE3Config:
             mark(("frame_inverse_adjoint_precision",),
                  f"gauge_transport={self.gauge_transport!r} severs the frame tables from autograd, so no frame "
                  "inverse takes a gradient")
-        if self.frame_parameterization in _NONGROUP_FRAME_PARAMETERIZATIONS:
+        if self.frame_parameterization in _EXPLICIT_PAIR_FRAME_PARAMETERIZATIONS:
             mark(("transport_chart_max_norm", "frame_pair_escalation_tol", "frame_inverse_adjoint_precision"),
-                 f"frame_parameterization={self.frame_parameterization!r} builds unconstrained non-group frames "
-                 "without matrix_exp or inverse-pair coupling")
+                 f"frame_parameterization={self.frame_parameterization!r} builds its frame pair explicitly, "
+                 "without matrix_exp")
         if (self.prior_covariance_table == "block_cholesky"
                 and (self.decode_mode == "linear" or not self.untie_decode_bank)):
             mark(("sigma_log_floor_mode",),
